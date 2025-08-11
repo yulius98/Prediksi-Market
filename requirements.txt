@@ -1,0 +1,7 @@
+numpy
+pandas
+requests
+matplotlib
+scikit-learn
+tensorflow
+yfinance
