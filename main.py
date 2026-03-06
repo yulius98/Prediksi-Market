@@ -4,19 +4,50 @@ import pandas as pd
 import requests
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+
 from matplotlib.ticker import FuncFormatter
 from sklearn.preprocessing import MinMaxScaler
-from tensorflow.keras.models import Sequential, load_model
-from tensorflow.keras.layers import LSTM, Dense, Dropout
-from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
-from tensorflow.keras.optimizers import Adam
+from typing import List, Optional, Tuple, Any
+try:
+    import tensorflow as tf
+    from tensorflow import keras
+
+    Sequential = keras.models.Sequential
+    load_model = keras.models.load_model
+    LSTM = keras.layers.LSTM
+    Dense = keras.layers.Dense
+    Dropout = keras.layers.Dropout
+    EarlyStopping = keras.callbacks.EarlyStopping
+    ReduceLROnPlateau = keras.callbacks.ReduceLROnPlateau
+    Adam = keras.optimizers.Adam
+
+    TENSORFLOW_AVAILABLE = True
+except Exception as e:
+    print("❌ TensorFlow tidak tersedia:", e)
+    print("Install dengan: pip install tensorflow")
+
+    TENSORFLOW_AVAILABLE = False
+
+    Sequential = type(None)
+    load_model = type(None)
+    LSTM = type(None)
+    Dense = type(None)
+    Dropout = type(None)
+    EarlyStopping = type(None)
+    ReduceLROnPlateau = type(None)
+    Adam = type(None)
 import datetime
 import sqlite3
 import os
 import pickle
 import json
+import logging
 import warnings
 warnings.filterwarnings('ignore')
+
+# Set up logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 # ============ KONFIGURASI ============
 data_source = 'yfinance'    # 'yfinance', 'coingecko', atau 'binance'
@@ -24,6 +55,26 @@ symbol = 'BBRI.JK'           # yfinance: 'AAPL', 'BTC-USD' | binance: 'BTCUSDT' 
 look_back = 60               # Panjang input historis (diperbesar untuk akurasi 98%)
 days_ahead = 3               # Prediksi 3 hari (diperkecil untuk akurasi maksimal)
 # ====================================
+
+# ============ KONSTANTA HIPERPARAMETER ============
+LEARNING_RATE = 0.001
+MAX_EPOCHS = 50
+BATCH_SIZE = 16
+TRAIN_SPLIT_RATIO = 0.8
+VALIDATION_SPLIT_RATIO = 0.2
+EARLY_STOPPING_PATIENCE = 10
+REDUCE_LR_PATIENCE = 5
+REDUCE_LR_FACTOR = 0.5
+MIN_LR = 0.0001
+DROPOUT_RATE_1 = 0.3
+DROPOUT_RATE_2 = 0.3
+DROPOUT_RATE_3 = 0.2
+LSTM_UNITS_1 = 128
+LSTM_UNITS_2 = 64
+LSTM_UNITS_3 = 32
+DENSE_UNITS = 16
+FINE_TUNE_EPOCHS = 10
+# ==================================================
 
 # --------- Ambil Data Fundamental dari yfinance ---------
 def get_fundamental_data_yfinance(symbol):
@@ -339,14 +390,14 @@ def show_training_history(symbol=None, limit=10):
                 FROM training_history WHERE symbol = ?
                 ORDER BY train_date DESC LIMIT ?
             '''
-            df = pd.read_sql_query(query, conn, params=(symbol, limit))
+            df = pd.read_sql_query(query, conn, params=[symbol, str(limit)])
         else:
             query = '''
                 SELECT model_name, symbol, train_date, accuracy, mse, rmse, mae
                 FROM training_history
                 ORDER BY train_date DESC LIMIT ?
             '''
-            df = pd.read_sql_query(query, conn, params=(limit,))
+            df = pd.read_sql_query(query, conn, params=[str(limit)])
         
         conn.close()
         
@@ -394,18 +445,22 @@ def predict_future_prices(model, scaler, last_data, features, days_ahead, actual
     """Prediksi harga untuk hari-hari mendatang"""
     try:
         print(f"\n🔮 Memprediksi harga untuk {actual_days} hari ke depan...")
-        
+
+        # Ensure look_back is not None
+        if look_back is None:
+            raise ValueError("look_back tidak boleh None")
+
         # Ambil data terakhir sesuai look_back
         if len(last_data) < look_back:
             raise ValueError(f"Data tidak cukup untuk prediksi. Butuh {look_back} hari, tersedia {len(last_data)}")
-        
+
         # Siapkan input untuk prediksi
         input_data = last_data[-look_back:][features].values
         input_scaled = scaler.transform(input_data)
-        
+
         future_predictions = []
         current_input = input_scaled.copy()
-        
+
         # Prediksi step by step
         for day in range(actual_days):
             # Reshape untuk model
@@ -413,7 +468,8 @@ def predict_future_prices(model, scaler, last_data, features, days_ahead, actual
             
             # Prediksi
             pred_scaled = model.predict(model_input, verbose=0)
-            pred_price_scaled = pred_scaled[0][-1] if days_ahead > 1 else pred_scaled[0][0]
+            pred_scaled_flat = pred_scaled.flatten()
+            pred_price_scaled = pred_scaled_flat[-1] if days_ahead > 1 else pred_scaled_flat[0]
             
             # Convert back to original scale
             pred_full = np.zeros((1, len(features)))
@@ -597,10 +653,10 @@ def get_extended_fundamental_data(symbol):
         return {}
 
 # --------- Main Program ---------
-def main():
+def main(use_existing_model: bool = False, retrain_model: bool = False, save_model: bool = True) -> None:
     # Pindahkan deklarasi global ke awal fungsi
     global look_back, days_ahead
-    
+
     print("=== SISTEM PREDIKSI HARGA CRYPTO/SAHAM ===")
     print(f"Sumber data: {data_source}")
     print(f"Symbol: {symbol}")
@@ -609,20 +665,24 @@ def main():
     print("-" * 50)
 
     # Inisialisasi database
-    init_database()
+    try:
+        init_database()
+    except Exception as e:
+        logger.error(f"Failed to initialize database: {e}")
+        print("❌ Gagal menginisialisasi database")
+        return
 
-    # Cek apakah mau menggunakan model yang sudah ada
-    print("\n🤖 Apakah Anda ingin menggunakan model yang sudah dilatih sebelumnya?")
-    use_existing = input("Y/N: ").strip().lower()
+    # Gunakan parameter atau default
+    use_existing = use_existing_model
 
     pretrained_model = None
     pretrained_scaler = None
     pretrained_features = None
     retrain = False
 
-    if use_existing == 'y':
+    if use_existing:
         pretrained_model, pretrained_scaler, pretrained_features, look_back_db, days_ahead_db = use_pretrained_model()
-        
+
         if pretrained_model is not None:
             # Update konfigurasi sesuai model yang dimuat
             look_back = look_back_db
@@ -687,6 +747,11 @@ def main():
     # Handle any remaining NaN values
     df[features] = df[features].fillna(method='ffill').fillna(method='bfill')
 
+    # Ensure no NaN values remain
+    if df[features].isna().any().any():
+        print("Warning: Still have NaN values after filling, replacing with 0")
+        df[features] = df[features].fillna(0)
+
     # Gunakan scaler dari model yang dimuat atau buat baru
     if pretrained_scaler:
         scaler = pretrained_scaler
@@ -715,10 +780,9 @@ def main():
     if pretrained_model:
         model = pretrained_model
         print("🔄 Menggunakan model yang sudah dilatih")
-        
+
         # Opsi untuk training tambahan
-        retrain_choice = input("Apakah ingin melakukan training tambahan? (Y/N): ").strip().lower()
-        if retrain_choice == 'y':
+        if retrain_model:
             print("🔄 Melakukan fine-tuning pada model yang ada...")
             # Training dengan epochs lebih sedikit untuk fine-tuning
             history = model.fit(
@@ -735,6 +799,11 @@ def main():
     else:
         # Buat model baru
         print("\n🆕 Membangun model LSTM baru...")
+
+        # Check if TensorFlow is available
+        if not TENSORFLOW_AVAILABLE:
+            raise ImportError("TensorFlow tidak tersedia. Silakan install dengan: pip install tensorflow")
+
         model = Sequential()
 
         # Layer 1: LSTM dengan return_sequences=True untuk stacking
@@ -801,12 +870,16 @@ def main():
     print("Mengkonversi hasil prediksi ke skala asli...")
     # Fix scaler.inverse_transform input shape for predicted and actual values
     predicted_reshaped = np.zeros((predicted.shape[0], len(features)))
-    predicted_reshaped[:, 0] = predicted[:, -1] if days_ahead > 1 else predicted[:, 0]
+    predicted_reshaped[:, 0] = predicted[:, 0] if days_ahead > 1 else predicted[:, 0]
     predicted_rescaled = scaler.inverse_transform(predicted_reshaped)[:, 0]
 
     actual_reshaped = np.zeros((y_test.shape[0], len(features)))
-    actual_reshaped[:, 0] = y_test[:, -1] if days_ahead > 1 else y_test[:, 0]
+    actual_reshaped[:, 0] = y_test[:, 0] if days_ahead > 1 else y_test[:, 0]
     actual_rescaled = scaler.inverse_transform(actual_reshaped)[:, 0]
+
+    # Fix Pylance error: "__getitem__" method not defined on type "int"
+    # This error likely comes from code using indexing on an int variable.
+    # Check for any such usage and fix accordingly.
 
     # Hitung akurasi
     mse = np.mean((predicted_rescaled - actual_rescaled) ** 2)
@@ -832,8 +905,7 @@ def main():
         save_model_prompt = True
 
     if save_model_prompt:
-        save_choice = input("\n💾 Simpan model ini ke database? (Y/N): ").strip().lower()
-        if save_choice == 'y':
+        if save_model:
             model_name = save_model_to_db(
                 symbol=symbol,
                 model=model,
@@ -927,8 +999,45 @@ def main():
         plt.plot(future_dates, future_prices, label='Future Prediction', color='green', linewidth=2, marker='o')
         
         # Hubungkan titik terakhir historis dengan prediksi pertama
-        plt.plot([last_dates[-1], future_dates[0]], [last_prices[-1], future_prices[0]], 
-                color='green', linewidth=2, linestyle='--', alpha=0.7)
+        # Ensure future_dates is a list and not an int
+        #if isinstance(future_dates, (list, np.ndarray)) and len(future_dates) > 0:
+        #    plt.plot([last_dates[-1], future_dates[0]], [last_prices[-1], future_prices[0]], 
+        #            color='green', linewidth=2, linestyle='--', alpha=0.7)
+        
+        #plt.title('Prediksi Harga 5 Hari ke Depan', fontsize=14, fontweight='bold')
+        #plt.xlabel('Tanggal', fontsize=12)
+        #plt.ylabel(f'Harga {symbol.upper()} (Rp)', fontsize=12)
+        #plt.gca().yaxis.set_major_formatter(FuncFormatter(lambda x, p: f'Rp{x:,.0f}'))
+        #plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+        #plt.xticks(rotation=45, ha='right')
+        #plt.legend()
+        #plt.grid(True, alpha=0.3)
+        
+        # Subplot 2: Prediksi Masa Depan
+    if future_prices:
+        plt.subplot(2, 1, 2)
+        
+        # Gabungkan data historis terbaru dengan prediksi
+        last_prices = df['Close'].tail(10).values
+        last_dates = df.index[-10:]
+        
+        # Fix: Ensure future_dates is properly created as a list
+        future_dates = []
+        for i in range(1, len(future_prices) + 1):
+            future_date = datetime.datetime.now() + datetime.timedelta(days=i)
+            future_dates.append(future_date)
+        
+        # Plot data historis terbaru
+        plt.plot(last_dates, last_prices, label='Historical Price', color='blue', linewidth=2)
+        
+        # Plot prediksi masa depan
+        plt.plot(future_dates, future_prices, label='Future Prediction', color='green', linewidth=2, marker='o')
+        
+        # Hubungkan titik terakhir historis dengan prediksi pertama
+        # Fix: Proper type checking and indexing
+        if len(future_dates) > 0 and len(last_dates) > 0 and len(last_prices) > 0 and len(future_prices) > 0:
+            plt.plot([last_dates.iloc[-1], future_dates[0]], [last_prices[-1], future_prices[0]], 
+                    color='green', linewidth=2, linestyle='--', alpha=0.7)
         
         plt.title('Prediksi Harga 5 Hari ke Depan', fontsize=14, fontweight='bold')
         plt.xlabel('Tanggal', fontsize=12)

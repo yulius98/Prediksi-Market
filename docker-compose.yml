@@ -1,0 +1,12 @@
+services:
+  prediksi-saham:
+    build: .
+    container_name: prediksi-saham-ai
+    ports:
+      - "8501:8501"
+    volumes:
+      # Mount direktori project agar model, scaler, dan database persist di host
+      - .:/app
+    environment:
+      - STREAMLIT_SERVER_MAX_UPLOAD_SIZE=200
+    restart: unless-stopped
