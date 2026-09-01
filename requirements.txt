@@ -1,9 +1,19 @@
 numpy
 pandas
 requests
-matplotlib
 scikit-learn
 yfinance
 streamlit
 plotly
 tensorflow
+
+# Fase 2 - Walk-forward validation, tuning & eksperimen arsitektur
+keras-tuner
+statsmodels
+
+# Fase 3 - LLM API (OpenAI/Groq); opsional, fallback lexicon tetap jalan tanpa ini
+openai
+python-dotenv
+
+# Dev / testing (Fase 1 - 2.7)
+pytest

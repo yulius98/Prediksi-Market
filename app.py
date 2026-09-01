@@ -1,6 +1,6 @@
 import datetime as dt
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
@@ -18,113 +18,58 @@ class PredictionResult:
     days_ahead: int
     features: List[str]
     df: pd.DataFrame
-    test_dates: pd.DatetimeIndex
-    actual_rescaled: np.ndarray
-    predicted_rescaled: np.ndarray
+    test_index: pd.DatetimeIndex
+    actual_h1: np.ndarray
+    pred_h1: np.ndarray
+    actual_prices: np.ndarray
+    pred_prices: np.ndarray
     future_dates: List[dt.datetime]
     future_prices: List[float]
-    metrics: Dict[str, float]
+    metrics: Dict[str, Any]
+    baseline: Dict[str, Any]
     fair_values: Dict[str, float]
     used_model: str
 
 
-def _ensure_datetime_index(df: pd.DataFrame) -> pd.DataFrame:
-    if not isinstance(df.index, pd.DatetimeIndex):
-        df = df.copy()
-        df.index = pd.to_datetime(df.index)
-    return df
-
-
-def _baseline_predictions(df: pd.DataFrame) -> Tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
-    """
-    Fallback tanpa TensorFlow:
-    - Prediksi untuk test set = harga kemarin (naive lag-1).
-    """
-    close = df["Close"].astype(float)
-    if len(close) < 30:
-        raise ValueError("Data terlalu sedikit untuk baseline (minimal 30 baris).")
-
-    actual = close.iloc[1:].to_numpy()
-    predicted = close.shift(1).iloc[1:].to_numpy()
-    dates = close.index[1:]
-    return dates, actual, predicted
-
-
-def _baseline_future_prices(df: pd.DataFrame, days: int = 5) -> List[float]:
-    """
-    Fallback tanpa TensorFlow:
-    - Prediksi 5 hari = SMA_10 terakhir (jika ada), jika tidak pakai Close terakhir.
-    """
-    if "SMA_10" in df.columns and not df["SMA_10"].isna().all():
-        base = float(df["SMA_10"].iloc[-1])
-    else:
-        base = float(df["Close"].iloc[-1])
-    return [base for _ in range(days)]
-
-
-def _build_features(data_source: str, df: pd.DataFrame) -> List[str]:
-    if data_source == "yfinance":
-        preferred = [
-            "Close",
-            "RSI",
-            "MACD",
-            "BB_Upper",
-            "BB_Lower",
-            "BB_Middle",
-            "SMA_10",
-            "SMA_50",
-            "Price_Change",
-            "Volume_MA",
-            "EPS",
-            "PE_Ratio",
-        ]
-    else:
-        preferred = [
-            "Close",
-            "RSI",
-            "MACD",
-            "BB_Upper",
-            "BB_Lower",
-            "BB_Middle",
-            "SMA_10",
-            "SMA_50",
-            "Price_Change",
-            "Volume_MA",
-        ]
-
-    available = [c for c in preferred if c in df.columns]
-    if "Close" not in available:
-        raise ValueError("Kolom 'Close' tidak ditemukan pada data.")
-    return available
+def _fill_from_dict(res: Dict) -> "PredictionResult":
+    return PredictionResult(
+        symbol=res.get("symbol", core.symbol),
+        data_source=res.get("data_source", core.data_source),
+        look_back=res.get("look_back", core.look_back),
+        days_ahead=res.get("days_ahead", core.days_ahead),
+        features=res.get("features", []),
+        df=res.get("df", pd.DataFrame()),
+        test_index=res.get("test_index", pd.DatetimeIndex([])),
+        actual_h1=np.asarray(res.get("actual_h1", [])),
+        pred_h1=np.asarray(res.get("pred_h1", [])),
+        actual_prices=np.asarray(res.get("actual_prices", [])),
+        pred_prices=np.asarray(res.get("pred_prices", [])),
+        future_dates=res.get("future_dates", []),
+        future_prices=res.get("future_prices", []),
+        metrics=res.get("metrics", {}),
+        baseline=res.get("metrics", {}).get("baseline", {}),
+        fair_values=res.get("fair_values", {}),
+        used_model=res.get("used_model", "model_baru"),
+    )
 
 
 def _make_timeseries_fig(
     symbol: str,
-    test_dates: pd.DatetimeIndex,
+    test_index: pd.DatetimeIndex,
     actual: np.ndarray,
     predicted: np.ndarray,
 ) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(
-        go.Scatter(
-            x=test_dates,
-            y=actual,
-            mode="lines",
-            name="Actual",
-            line=dict(width=2, color="#2563eb"),
-        )
+        go.Scatter(x=test_index, y=actual, mode="lines", name="Actual",
+                   line=dict(width=2, color="#2563eb"))
     )
     fig.add_trace(
-        go.Scatter(
-            x=test_dates,
-            y=predicted,
-            mode="lines",
-            name="Predicted",
-            line=dict(width=2, color="#ef4444"),
-        )
+        go.Scatter(x=test_index, y=predicted, mode="lines", name="Predicted",
+                   line=dict(width=2, color="#ef4444"))
     )
     fig.update_layout(
-        title=f"Prediksi vs Actual ({symbol.upper()})",
+        title=f"Prediksi vs Actual — Horizon 1 ({symbol.upper()})",
         height=420,
         margin=dict(l=10, r=10, t=50, b=10),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
@@ -143,32 +88,19 @@ def _make_future_fig(
 ) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(
-        go.Scatter(
-            x=hist_dates,
-            y=hist_prices,
-            mode="lines",
-            name="Historical (10 hari)",
-            line=dict(width=2, color="#2563eb"),
-        )
+        go.Scatter(x=hist_dates, y=hist_prices, mode="lines", name="Historical (10 hari)",
+                   line=dict(width=2, color="#2563eb"))
     )
     fig.add_trace(
-        go.Scatter(
-            x=future_dates,
-            y=future_prices,
-            mode="lines+markers",
-            name="Prediksi (5 hari)",
-            line=dict(width=2, color="#22c55e"),
-        )
+        go.Scatter(x=future_dates, y=future_prices, mode="lines+markers",
+                   name="Prediksi (5 hari)", line=dict(width=2, color="#22c55e"))
     )
     if len(hist_dates) > 0 and len(future_dates) > 0:
         fig.add_trace(
-            go.Scatter(
-                x=[hist_dates[-1], future_dates[0]],
-                y=[float(hist_prices[-1]), float(future_prices[0])],
-                mode="lines",
-                showlegend=False,
-                line=dict(width=2, dash="dash", color="#22c55e"),
-            )
+            go.Scatter(x=[hist_dates[-1], future_dates[0]],
+                       y=[float(hist_prices[-1]), float(future_prices[0])],
+                       mode="lines", showlegend=False,
+                       line=dict(width=2, dash="dash", color="#22c55e"))
         )
     fig.update_layout(
         title=f"Prediksi 5 Hari ke Depan ({symbol.upper()})",
@@ -181,224 +113,14 @@ def _make_future_fig(
     return fig
 
 
-def run_pipeline(
-    *,
-    data_source: str,
-    symbol: str,
-    look_back: int,
-    days_ahead: int,
-    use_best_model: bool,
-    retrain_model: bool,
-    save_model: bool,
-) -> PredictionResult:
-    core.data_source = data_source
-    core.symbol = symbol
-    core.look_back = int(look_back)
-    core.days_ahead = int(days_ahead)
-
-    core.init_database()
-
-    pretrained_model = None
-    pretrained_scaler = None
-    pretrained_features = None
-    used_model = "model_baru"
-
-    if use_best_model:
-        (
-            pretrained_model,
-            pretrained_scaler,
-            pretrained_features,
-            look_back_db,
-            days_ahead_db,
-        ) = core.load_model_from_db(symbol=symbol, get_best=True)
-        if pretrained_model is not None:
-            core.look_back = int(look_back_db)
-            core.days_ahead = int(days_ahead_db)
-            used_model = "model_terbaik_db"
-
-    df = core.load_data(data_source, symbol)
-    df = _ensure_datetime_index(df)
-
-    if data_source == "yfinance":
-        df_f = core.get_fundamental_data_yfinance(symbol)
-        df_f = _ensure_datetime_index(df_f)
-        df = df.join(df_f, how="left")
-        df["EPS"] = df["EPS"].fillna(method="ffill").fillna(df["EPS"].mean())
-        df["PE_Ratio"] = df["PE_Ratio"].fillna(method="ffill").fillna(df["PE_Ratio"].mean())
-
-    df = core.add_indicators(df)
-
-    # Jika TensorFlow tidak tersedia, tetap jalankan UI dengan baseline (tanpa LSTM).
-    if not core.TENSORFLOW_AVAILABLE:
-        test_dates, actual_rescaled, predicted_rescaled = _baseline_predictions(df)
-        mse = float(np.mean((predicted_rescaled - actual_rescaled) ** 2))
-        rmse = float(np.sqrt(mse))
-        mae = float(np.mean(np.abs(predicted_rescaled - actual_rescaled)))
-        avg_price = float(np.mean(actual_rescaled)) if len(actual_rescaled) else 0.0
-        accuracy = float(max(0.0, (1 - (mae / avg_price)) * 100)) if avg_price else 0.0
-        metrics = {"mse": mse, "rmse": rmse, "mae": mae, "accuracy": accuracy}
-
-        future_prices = _baseline_future_prices(df, days=5)
-        future_dates = [dt.datetime.now() + dt.timedelta(days=i) for i in range(1, len(future_prices) + 1)]
-
-        fair_values: Dict[str, float] = {}
-        if data_source == "yfinance":
-            extended = core.get_extended_fundamental_data(symbol)
-            current_price = float(df["Close"].iloc[-1])
-            eps = float(df["EPS"].iloc[-1]) if "EPS" in df.columns else None
-            pe = float(df["PE_Ratio"].iloc[-1]) if "PE_Ratio" in df.columns else None
-            fair_values = core.calculate_fair_value(symbol, current_price, eps, pe, extended) or {}
-
-        return PredictionResult(
-            symbol=symbol,
-            data_source=data_source,
-            look_back=int(core.look_back),
-            days_ahead=int(core.days_ahead),
-            features=_build_features(data_source, df),
-            df=df,
-            test_dates=test_dates,
-            actual_rescaled=actual_rescaled,
-            predicted_rescaled=predicted_rescaled,
-            future_dates=future_dates,
-            future_prices=future_prices,
-            metrics=metrics,
-            fair_values={k: float(v) for k, v in fair_values.items() if isinstance(v, (int, float))},
-            used_model="baseline_no_tensorflow",
-        )
-
-    features = pretrained_features if pretrained_features else _build_features(data_source, df)
-    features = [f for f in features if f in df.columns]
-    df[features] = df[features].fillna(method="ffill").fillna(method="bfill").fillna(0)
-
-    if len(df) < core.look_back + core.days_ahead:
-        raise ValueError(
-            f"Data tidak cukup. Butuh minimal {core.look_back + core.days_ahead} baris, tersedia {len(df)}."
-        )
-
-    if pretrained_scaler is not None:
-        scaler = pretrained_scaler
-        scaled = scaler.transform(df[features])
-    else:
-        scaler = core.MinMaxScaler()
-        scaled = scaler.fit_transform(df[features])
-
-    X_data, y_data = core.create_multistep_dataset(scaled, core.look_back, core.days_ahead)
-    train_size = int(len(X_data) * 0.8)
-    X_train, y_train = X_data[:train_size], y_data[:train_size]
-    X_test, y_test = X_data[train_size:], y_data[train_size:]
-
-    if pretrained_model is not None:
-        model = pretrained_model
-        if retrain_model:
-            model.fit(
-                X_train,
-                y_train,
-                epochs=10,
-                batch_size=16,
-                validation_split=0.2,
-                verbose=0,
-            )
-            used_model = "fine_tuned"
-    else:
-        if not core.TENSORFLOW_AVAILABLE:
-            raise ImportError("TensorFlow tidak tersedia. Install dengan `pip install tensorflow`.")
-
-        model = core.Sequential()
-        model.add(core.LSTM(128, return_sequences=True, input_shape=(X_train.shape[1], X_train.shape[2])))
-        model.add(core.Dropout(0.3))
-        model.add(core.LSTM(64, return_sequences=True))
-        model.add(core.Dropout(0.3))
-        model.add(core.LSTM(32))
-        model.add(core.Dropout(0.2))
-        model.add(core.Dense(16, activation="relu"))
-        model.add(core.Dense(core.days_ahead))
-
-        optimizer = core.Adam(learning_rate=0.001)
-        model.compile(optimizer=optimizer, loss="mse", metrics=["mae"])
-
-        early_stopping = core.EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True, verbose=0)
-        reduce_lr = core.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=5, min_lr=0.0001, verbose=0)
-
-        model.fit(
-            X_train,
-            y_train,
-            epochs=50,
-            batch_size=16,
-            validation_split=0.2,
-            callbacks=[early_stopping, reduce_lr],
-            verbose=0,
-        )
-
-    predicted = model.predict(X_test, verbose=0)
-
-    predicted_reshaped = np.zeros((predicted.shape[0], len(features)))
-    predicted_reshaped[:, 0] = predicted[:, 0]
-    predicted_rescaled = scaler.inverse_transform(predicted_reshaped)[:, 0]
-
-    actual_reshaped = np.zeros((y_test.shape[0], len(features)))
-    actual_reshaped[:, 0] = y_test[:, 0]
-    actual_rescaled = scaler.inverse_transform(actual_reshaped)[:, 0]
-
-    mse = float(np.mean((predicted_rescaled - actual_rescaled) ** 2))
-    rmse = float(np.sqrt(mse))
-    mae = float(np.mean(np.abs(predicted_rescaled - actual_rescaled)))
-    avg_price = float(np.mean(actual_rescaled)) if len(actual_rescaled) else 0.0
-    accuracy = float(max(0.0, (1 - (mae / avg_price)) * 100)) if avg_price else 0.0
-
-    metrics = {"mse": mse, "rmse": rmse, "mae": mae, "accuracy": accuracy}
-
-    if save_model:
-        try:
-            core.save_model_to_db(
-                symbol=symbol,
-                model=model,
-                scaler=scaler,
-                accuracy=accuracy,
-                mse=mse,
-                rmse=rmse,
-                mae=mae,
-                epochs_trained=0,
-                features=features,
-            )
-        except Exception:
-            pass
-
-    future_prices = core.predict_future_prices(
-        model,
-        scaler,
-        df,
-        features,
-        core.days_ahead,
-        actual_days=5,
-    )
-    future_dates = [dt.datetime.now() + dt.timedelta(days=i) for i in range(1, len(future_prices) + 1)]
-
-    fair_values: Dict[str, float] = {}
-    if data_source == "yfinance":
-        extended = core.get_extended_fundamental_data(symbol)
-        current_price = float(df["Close"].iloc[-1])
-        eps = float(df["EPS"].iloc[-1]) if "EPS" in df.columns else None
-        pe = float(df["PE_Ratio"].iloc[-1]) if "PE_Ratio" in df.columns else None
-        fair_values = core.calculate_fair_value(symbol, current_price, eps, pe, extended) or {}
-
-    test_dates = df.index[-len(actual_rescaled) :] if len(actual_rescaled) else df.index[:0]
-
-    return PredictionResult(
-        symbol=symbol,
-        data_source=data_source,
-        look_back=int(core.look_back),
-        days_ahead=int(core.days_ahead),
-        features=features,
-        df=df,
-        test_dates=test_dates,
-        actual_rescaled=actual_rescaled,
-        predicted_rescaled=predicted_rescaled,
-        future_dates=future_dates,
-        future_prices=future_prices,
-        metrics=metrics,
-        fair_values={k: float(v) for k, v in fair_values.items() if isinstance(v, (int, float))},
-        used_model=used_model,
-    )
+def _fmt_num(v, digits: int = 1) -> str:
+    try:
+        f = float(v)
+        if f != f:  # NaN
+            return "-"
+        return f"{f:.{digits}f}"
+    except (TypeError, ValueError):
+        return "-"
 
 
 st.set_page_config(page_title="Prediksi Saham AI", page_icon="📈", layout="wide")
@@ -414,13 +136,17 @@ st.markdown(
 )
 
 st.title("Prediksi Saham/Crypto berbasis LSTM")
-st.caption("UI responsif untuk menjalankan pipeline prediksi di browser.")
+st.caption(
+    "Fase 1: pipeline jujur (split time-based sebelum scaling, target return, "
+    "metrik standar + baseline). Fase 2: walk-forward validation, eksperimen "
+    "arsitektur pembanding (LSTM/GRU/regresi/ARIMA/SARIMA)."
+)
 
 if not core.TENSORFLOW_AVAILABLE:
     st.warning(
-        "TensorFlow tidak terdeteksi di environment ini (umumnya karena versi Python terlalu baru). "
-        "Aplikasi tetap bisa jalan dengan **mode baseline**. "
-        "Jika ingin mode LSTM, gunakan Python 3.10–3.12 lalu install TensorFlow."
+        "TensorFlow tidak terdeteksi di environment ini. "
+        "Aplikasi hanya akan berjalan pada mode baseline / hasil tidak penuh. "
+        "Gunakan Python 3.10–3.12 lalu install TensorFlow untuk mode LSTM penuh."
     )
 
 with st.sidebar:
@@ -432,48 +158,140 @@ with st.sidebar:
     with col_a:
         look_back = st.slider("Look-back", min_value=20, max_value=200, value=60, step=5)
     with col_b:
-        days_ahead = st.slider("Days ahead (multi-step)", min_value=1, max_value=10, value=3, step=1)
+        days_ahead = st.slider("Days ahead", min_value=1, max_value=10, value=3, step=1)
 
     st.divider()
-    use_best_model = st.checkbox("Gunakan model terbaik dari database (jika ada)", value=True)
-    retrain_model = st.checkbox("Fine-tune model (10 epoch)", value=False, disabled=not use_best_model)
+    use_best_model = st.checkbox("Gunakan model terbaik dari database (jika ada)", value=False)
+    retrain_model = st.checkbox("Fine-tune model", value=False, disabled=not use_best_model)
     save_model = st.checkbox("Simpan model (jika training/fine-tune)", value=False)
-    run_btn = st.button("Jalankan Prediksi", type="primary", use_container_width=True)
+    run_btn = st.button("Jalankan Prediksi", type="primary", width="stretch")
+
+    st.divider()
+    st.subheader("Eksperimen (Fase 2)")
+    run_experiment = st.checkbox("Jalankan eksperimen arsitektur (walk-forward)", value=False)
 
 if not run_btn:
     st.info("Atur parameter di sidebar, lalu klik **Jalankan Prediksi**.")
     st.stop()
 
 with st.spinner("Menjalankan pipeline... (training bisa cukup lama)"):
-    result = run_pipeline(
-        data_source=data_source,
-        symbol=symbol.strip(),
-        look_back=look_back,
-        days_ahead=days_ahead,
+    raw = core.run_pipeline(
+        data_source_=data_source,
+        symbol_=symbol.strip(),
+        look_back_=look_back,
+        days_ahead_=days_ahead,
         use_best_model=use_best_model,
         retrain_model=retrain_model,
         save_model=save_model,
+        verbose=0,
     )
+    result = _fill_from_dict(raw)
 
-top = st.container()
-with top:
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Akurasi relatif", f"{result.metrics['accuracy']:.1f}%")
-    c2.metric("MAE", f"Rp{result.metrics['mae']:,.2f}")
-    c3.metric("RMSE", f"Rp{result.metrics['rmse']:,.2f}")
-    c4.metric("Model", result.used_model)
+m = result.metrics
+base = result.baseline
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Directional Accuracy", f"{_fmt_num(m.get('directional_accuracy'))}%")
+c2.metric("MAPE", f"{_fmt_num(m.get('mape'))}%")
+c3.metric("R²", _fmt_num(m.get("r2"), 3))
+c4.metric("RMSE", f"Rp{_fmt_num(m.get('rmse'), 0)}")
+
+c5, c6, c7, c8 = st.columns(4)
+c5.metric("MAE", f"Rp{_fmt_num(m.get('mae'), 0)}")
+c6.metric("Model", result.used_model)
+c7.metric("Baseline Naive MAPE", f"{_fmt_num(base.get('naive', {}).get('mape'))}%")
+c8.metric("Baseline Naive DACC", f"{_fmt_num(base.get('naive', {}).get('directional_accuracy'))}%")
+
+if base:
+    with st.expander("Perbandingan vs Baseline (Fase 1 — 2.3)"):
+        rows = []
+        casing = {"naive": "Naive Persistence", "sma": "SMA-20"}
+        for key in ("naive", "sma"):
+            b = base.get(key, {})
+            if not b:
+                continue
+            rows.append({
+                "Baseline": casing[key],
+                "MAPE (%)": _fmt_num(b.get("mape")),
+                "R²": _fmt_num(b.get("r2"), 3),
+                "Directional Acc (%)": _fmt_num(b.get("directional_accuracy")),
+                "MAE": f"Rp{_fmt_num(b.get('mae'), 0)}",
+            })
+        if rows:
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.caption(
+            "Catatan: model diukur pada harga kumulatif multi-step (rata-rata seluruh horizon), "
+            "sedangkan baseline diukur pada deret harga test penuh. Arah keputusan utama: "
+            "apakah model mengalahkan naive persistence secara konsisten."
+        )
+
+if run_experiment:
+    st.markdown("---")
+    with st.spinner("Menjalankan eksperimen arsitektur (walk-forward, expanding window)... bisa lama"):
+        try:
+            exp = core.run_architecture_experiment(
+                data_source_=data_source,
+                symbol_=symbol.strip(),
+                look_back=look_back,
+                days_ahead=days_ahead,
+                n_folds=5,
+                max_epochs=10,
+                verbose=0,
+            )
+        except Exception as e:
+            st.error(f"Gagal menjalankan eksperimen: {e}")
+            exp = None
+
+    if exp:
+        st.subheader("Eksperimen Arsitektur — Walk-Forward (Fase 2)")
+        st.caption(
+            "Expanding window: train membesar tiap fold, test berukuran tetap. "
+            "Setiap fold: scaler di-fit hanya di train (bebas leakage). Nilai = rata-rata antar fold."
+        )
+        rows = []
+        casing_map = {"LSTM": "LSTM", "GRU": "GRU", "Regresi": "Regresi teknikal",
+                      "ARIMA": "ARIMA", "SARIMA": "SARIMA"}
+        for model, res in exp["results"].items():
+            s = res.get("summary", {})
+            rows.append({
+                "Model": casing_map.get(model, model),
+                "MAPE (%)": _fmt_num(s.get("mape", {}).get("mean")),
+                "DACC (%)": _fmt_num(s.get("directional_accuracy", {}).get("mean")),
+                "R²": _fmt_num(s.get("r2", {}).get("mean"), 3),
+                "MAE": f"Rp{_fmt_num(s.get('mae', {}).get('mean'), 0)}",
+                "RMSE": f"Rp{_fmt_num(s.get('rmse', {}).get('mean'), 0)}",
+            })
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+        with st.expander("Distribusi metrik antar fold (LSTM, GRU)"):
+            for model in ("LSTM", "GRU"):
+                s = exp["results"].get(model, {}).get("summary", {})
+                if not s:
+                    st.write(f"**{model}**: tidak ada fold.")
+                    continue
+                dist = pd.DataFrame(
+                    [
+                        {"Metric": k, **{kk: vv for kk, vv in v.items()}}
+                        for k, v in s.items()
+                    ]
+                )
+                st.markdown(f"**{model}**")
+                st.dataframe(dist, width="stretch", hide_index=True)
 
 tabs = st.tabs(["Grafik", "Prediksi 5 Hari", "Fair Value", "Data & Fitur"])
 
 with tabs[0]:
-    fig1 = _make_timeseries_fig(result.symbol, result.test_dates, result.actual_rescaled, result.predicted_rescaled)
-    st.plotly_chart(fig1, use_container_width=True)
+    if result.test_index.size and result.actual_h1.size:
+        fig1 = _make_timeseries_fig(result.symbol, result.test_index, result.actual_h1, result.pred_h1)
+        st.plotly_chart(fig1, width="stretch")
+    else:
+        st.warning("Tidak ada data test untuk digambar.")
 
     if result.future_prices:
         last_dates = result.df.index[-10:]
         last_prices = result.df["Close"].tail(10).values
         fig2 = _make_future_fig(result.symbol, last_dates, last_prices, result.future_dates, result.future_prices)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
     else:
         st.warning("Prediksi masa depan tidak tersedia (cek error pipeline / model).")
 
@@ -485,7 +303,7 @@ with tabs[1]:
                 "Prediksi (Rp)": result.future_prices,
             }
         )
-        st.dataframe(pred_tbl, use_container_width=True, hide_index=True)
+        st.dataframe(pred_tbl, width="stretch", hide_index=True)
     else:
         st.info("Belum ada prediksi masa depan.")
 
@@ -494,13 +312,13 @@ with tabs[2]:
         fv = pd.DataFrame(
             [{"Metode": k, "Nilai (Rp)": v} for k, v in result.fair_values.items()]
         ).sort_values("Metode")
-        st.dataframe(fv, use_container_width=True, hide_index=True)
+        st.dataframe(fv, width="stretch", hide_index=True)
     else:
-        st.info("Fair value hanya dihitung untuk `yfinance` dan jika data fundamental tersedia.")
+        st.info("Fair value hanya dihitung untuk `yfinance` dan jika data fundamental tersedia (2.6).")
 
 with tabs[3]:
-    st.write("Fitur yang dipakai:")
+    st.write("Fitur yang dipakai (EPS/P/E **tidak** lagi jadi fitur harian — §2.6):")
     st.code(", ".join(result.features))
     st.write("Cuplikan data terbaru:")
-    st.dataframe(result.df.tail(20), use_container_width=True)
-
+    if not result.df.empty:
+        st.dataframe(result.df.tail(20), width="stretch")

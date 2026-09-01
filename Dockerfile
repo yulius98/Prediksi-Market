@@ -14,6 +14,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy kode aplikasi
 COPY main.py .
+COPY pipeline.py .
+COPY validation.py .
+COPY sentiment.py .
 COPY app.py .
 
 # Buat direktori untuk model dan scaler (persistence via volume)

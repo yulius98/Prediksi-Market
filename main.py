@@ -1,257 +1,248 @@
-import yfinance as yf
-import numpy as np
-import pandas as pd
-import requests
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-
-from matplotlib.ticker import FuncFormatter
-from sklearn.preprocessing import MinMaxScaler
-from typing import List, Optional, Tuple, Any
-try:
-    import tensorflow as tf
-    from tensorflow import keras
-
-    Sequential = keras.models.Sequential
-    load_model = keras.models.load_model
-    LSTM = keras.layers.LSTM
-    Dense = keras.layers.Dense
-    Dropout = keras.layers.Dropout
-    EarlyStopping = keras.callbacks.EarlyStopping
-    ReduceLROnPlateau = keras.callbacks.ReduceLROnPlateau
-    Adam = keras.optimizers.Adam
-
-    TENSORFLOW_AVAILABLE = True
-except Exception as e:
-    print("❌ TensorFlow tidak tersedia:", e)
-    print("Install dengan: pip install tensorflow")
-
-    TENSORFLOW_AVAILABLE = False
-
-    Sequential = type(None)
-    load_model = type(None)
-    LSTM = type(None)
-    Dense = type(None)
-    Dropout = type(None)
-    EarlyStopping = type(None)
-    ReduceLROnPlateau = type(None)
-    Adam = type(None)
 import datetime
-import sqlite3
-import os
-import pickle
 import json
 import logging
+import os
+import pickle
+import random
+import sqlite3
 import warnings
+
 warnings.filterwarnings('ignore')
 
-# Set up logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+from sklearn.preprocessing import MinMaxScaler
+from typing import Dict, List, Optional, Tuple
+
+try:
+    import tensorflow as tf
+    from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
+    from tensorflow.keras.layers import Dense, Dropout, LSTM
+    from tensorflow.keras.models import Sequential, load_model
+    from tensorflow.keras.optimizers import Adam
+
+    TENSORFLOW_AVAILABLE = True
+except Exception as e:  # pragma: no cover - fallback env
+    print("TensorFlow tidak tersedia:", e)
+    TENSORFLOW_AVAILABLE = False
+    Adam = Dense = Dropout = EarlyStopping = LSTM = None
+    ReduceLROnPlateau = Sequential = load_model = None
+
+import pipeline as pl
+import validation as val
+
+# ---------------------------------------------------------------------------
+# Reproducibility (2.7)
+# ---------------------------------------------------------------------------
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+if TENSORFLOW_AVAILABLE:
+    tf.random.set_seed(SEED)
+    tf.keras.utils.set_random_seed(SEED)
+
+# ---------------------------------------------------------------------------
+# Konfigurasi & hiperparameter (tetap bisa dioverride via argumen fungsi)
+# ---------------------------------------------------------------------------
+_config = {
+    "data_source": "yfinance",
+    "symbol": "BBRI.JK",
+    "look_back": 60,
+    "days_ahead": 3,
+    "learning_rate": 0.001,
+    "max_epochs": 50,
+    "batch_size": 16,
+    "train_ratio": 0.8,
+    "val_ratio": 0.2,
+    "early_stopping_patience": 10,
+    "reduce_lr_patience": 5,
+    "reduce_lr_factor": 0.5,
+    "min_lr": 0.0001,
+    "dropout_1": 0.3,
+    "dropout_2": 0.3,
+    "dropout_3": 0.2,
+    "lstm_units_1": 128,
+    "lstm_units_2": 64,
+    "lstm_units_3": 32,
+    "dense_units": 16,
+    "fine_tune_epochs": 10,
+}
+
+_global = {
+    "data_source": _config["data_source"],
+    "symbol": _config["symbol"],
+    "look_back": _config["look_back"],
+    "days_ahead": _config["days_ahead"],
+}
+
 logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
-# ============ KONFIGURASI ============
-data_source = 'yfinance'    # 'yfinance', 'coingecko', atau 'binance'
-symbol = 'BBRI.JK'           # yfinance: 'AAPL', 'BTC-USD' | binance: 'BTCUSDT' | coingecko: 'bitcoin'
-look_back = 60               # Panjang input historis (diperbesar untuk akurasi 98%)
-days_ahead = 3               # Prediksi 3 hari (diperkecil untuk akurasi maksimal)
-# ====================================
 
-# ============ KONSTANTA HIPERPARAMETER ============
-LEARNING_RATE = 0.001
-MAX_EPOCHS = 50
-BATCH_SIZE = 16
-TRAIN_SPLIT_RATIO = 0.8
-VALIDATION_SPLIT_RATIO = 0.2
-EARLY_STOPPING_PATIENCE = 10
-REDUCE_LR_PATIENCE = 5
-REDUCE_LR_FACTOR = 0.5
-MIN_LR = 0.0001
-DROPOUT_RATE_1 = 0.3
-DROPOUT_RATE_2 = 0.3
-DROPOUT_RATE_3 = 0.2
-LSTM_UNITS_1 = 128
-LSTM_UNITS_2 = 64
-LSTM_UNITS_3 = 32
-DENSE_UNITS = 16
-FINE_TUNE_EPOCHS = 10
-# ==================================================
+# Pencatat konfigurasi agar dipakai global (untuk kompatibilitas main.py global)
+def _set_params(data_source, symbol, look_back, days_ahead):
+    _global["data_source"] = data_source if data_source is not None else _global["data_source"]
+    _global["symbol"] = symbol if symbol is not None else _global["symbol"]
+    _global["look_back"] = int(look_back) if look_back is not None else _global["look_back"]
+    _global["days_ahead"] = int(days_ahead) if days_ahead is not None else _global["days_ahead"]
 
-# --------- Ambil Data Fundamental dari yfinance ---------
-def get_fundamental_data_yfinance(symbol):
-    try:
-        print(f"Mengunduh data fundamental {symbol} dari Yahoo Finance...")
-        ticker = yf.Ticker(symbol)
-        # Ambil EPS (Earnings Per Share) trailing twelve months (ttm)
-        eps = ticker.info.get('trailingEps', None)
-        # Ambil P/E ratio (price to earnings ratio) trailing twelve months (ttm)
-        pe_ratio = ticker.info.get('trailingPE', None)
-        if eps is None or pe_ratio is None:
-            # Gunakan nilai default jika data tidak tersedia
-            eps = eps or 1000.0  # Default EPS
-            pe_ratio = pe_ratio or 10.0  # Default P/E
-            print(f"Warning: Menggunakan data fundamental default - EPS: {eps}, P/E: {pe_ratio}")
-        
-        # Buat DataFrame dengan tanggal index sama dengan harga, isi dengan nilai EPS dan P/E yang sama (forward fill)
-        # Karena data fundamental biasanya kuartalan, kita buat dataframe dengan tanggal harian dan isi dengan nilai yang sama
-        df_fundamental = pd.DataFrame(index=pd.date_range(start='2019-01-01', end=datetime.datetime.today()))
-        df_fundamental['EPS'] = eps
-        df_fundamental['PE_Ratio'] = pe_ratio
-        print(f"Data fundamental berhasil diunduh: EPS={eps}, P/E={pe_ratio}")
-        return df_fundamental
-    except Exception as e:
-        print(f"Error mengunduh data fundamental dari Yahoo Finance: {e}")
-        # Return default values
-        df_fundamental = pd.DataFrame(index=pd.date_range(start='2019-01-01', end=datetime.datetime.today()))
-        df_fundamental['EPS'] = 1000.0
-        df_fundamental['PE_Ratio'] = 10.0
-        return df_fundamental
 
-# --------- Ambil Data Berdasarkan Sumber ---------
-def get_data_yfinance(symbol):
-    try:
-        print(f"Mengunduh data teknical {symbol} dari Yahoo Finance...")
-        df = yf.download(symbol, start='2019-01-01', progress=False)
-        if df is None or df.empty:
-            raise ValueError(f"Data untuk {symbol} tidak ditemukan atau kosong")
-        
-        # Fix: Handle MultiIndex columns from yfinance
-        if isinstance(df.columns, pd.MultiIndex):
-            # Flatten the MultiIndex columns
-            df.columns = df.columns.droplevel(1)
-        
-        print(f"Berhasil mengunduh {len(df)} baris data")
-        return df[['Close']]
-    except Exception as e:
-        print(f"Error mengunduh dari Yahoo Finance: {e}")
-        raise
+data_source = _global["data_source"]
+symbol = _global["symbol"]
+look_back = _global["look_back"]
+days_ahead = _global["days_ahead"]
 
-def get_data_binance(symbol):
-    try:
-        print(f"Mengunduh data {symbol} dari Binance...")
-        url = f'https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1d&limit=1000'
-        res = requests.get(url, timeout=10).json()
-        if 'code' in res:  # Error response dari Binance
-            raise ValueError(f"Error dari Binance API: {res}")
-        # Pastikan res adalah list of list sebelum menambahkan columns
-        if isinstance(res, list) and all(isinstance(row, list) for row in res):
-            df = pd.DataFrame(res, columns=[
-                'timestamp', 'open', 'high', 'low', 'close', 'volume',
-                'close_time', 'quote_asset_volume', 'number_of_trades',
-                'taker_buy_base_asset_volume', 'taker_buy_quote_asset_volume', 'ignore'
-            ])
-        else:
-            raise ValueError(f"Format data Binance tidak sesuai: {res}")
-        df['Date'] = pd.to_datetime(df['timestamp'], unit='ms')
-        df.set_index('Date', inplace=True)
-        df['Close'] = df['close'].astype(float)
-        print(f"Berhasil mengunduh {len(df)} baris data")
-        return df[['Close']]
-    except Exception as e:
-        print(f"Error mengunduh dari Binance: {e}")
-        raise
 
-def get_data_coingecko(symbol):
-    try:
-        print(f"Mengunduh data {symbol} dari CoinGecko...")
-        coin_ids = {
-            'bitcoin': 'bitcoin',
-            'ethereum': 'ethereum',
-            'dogecoin': 'dogecoin'
-        }
-        if symbol not in coin_ids:
-            raise ValueError(f"Symbol {symbol} tidak didukung CoinGecko. Gunakan: {list(coin_ids.keys())}")
-        
-        # Gunakan 365 hari untuk akurasi maksimal
-        url = f'https://api.coingecko.com/api/v3/coins/{coin_ids[symbol]}/market_chart?vs_currency=usd&days=365'
-        res = requests.get(url, timeout=10).json()
-        if 'error' in res:
-            raise ValueError(f"Error dari CoinGecko API: {res}")
-        prices = res['prices']
-        df = pd.DataFrame(prices, columns=['timestamp', 'Close'])
-        df['Date'] = pd.to_datetime(df['timestamp'], unit='ms')
-        df.set_index('Date', inplace=True)
-        print(f"Berhasil mengunduh {len(df)} baris data")
-        print(f"Harga terbaru: ${df['Close'].iloc[-1]:.2f}")
-        print(f"Range harga: ${df['Close'].min():.2f} - ${df['Close'].max():.2f}")
-        return df[['Close']]
-    except Exception as e:
-        print(f"Error mengunduh dari CoinGecko: {e}")
-        raise
+# ---------------------------------------------------------------------------
+# Pengambilan data (tidak berubah secara fungsi)
+# ---------------------------------------------------------------------------
+def get_data_yfinance(symbol_: str) -> pd.DataFrame:
+    print(f"Mengunduh data teknikal {symbol_} dari Yahoo Finance...")
+    df = yf.download(symbol_, start="2019-01-01", progress=False)
+    if df is None or df.empty:
+        raise ValueError(f"Data untuk {symbol_} tidak ditemukan atau kosong")
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.droplevel(1)
+    if not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index)
+    return df[["Close"]].astype(float)
 
-def load_data(source, symbol):
+
+def get_data_binance(symbol_: str) -> pd.DataFrame:
+    import requests
+
+    print(f"Mengunduh data {symbol_} dari Binance...")
+    url = f"https://api.binance.com/api/v3/klines?symbol={symbol_}&interval=1d&limit=1000"
+    res = requests.get(url, timeout=10).json()
+    if isinstance(res, dict) and "code" in res:
+        raise ValueError(f"Error dari Binance API: {res}")
+    if not (isinstance(res, list) and all(isinstance(r, list) for r in res)):
+        raise ValueError("Format data Binance tidak sesuai")
+    df = pd.DataFrame(
+        res,
+        columns=[
+            "timestamp", "open", "high", "low", "close", "volume",
+            "close_time", "quote_asset_volume", "number_of_trades",
+            "taker_buy_base_asset_volume", "taker_buy_quote_asset_volume", "ignore",
+        ],
+    )
+    df["Date"] = pd.to_datetime(df["timestamp"], unit="ms")
+    df.set_index("Date", inplace=True)
+    df["Close"] = df["close"].astype(float)
+    return df[["Close"]]
+
+
+def get_data_coingecko(symbol_: str) -> pd.DataFrame:
+    import requests
+
+    print(f"Mengunduh data {symbol_} dari CoinGecko...")
+    coin_ids = {"bitcoin": "bitcoin", "ethereum": "ethereum", "dogecoin": "dogecoin"}
+    if symbol_ not in coin_ids:
+        raise ValueError(f"Symbol {symbol_} tidak didukung CoinGecko.")
+    url = f"https://api.coingecko.com/api/v3/coins/{coin_ids[symbol_]}/market_chart?vs_currency=usd&days=365"
+    res = requests.get(url, timeout=10).json()
+    if "error" in res:
+        raise ValueError(f"Error dari CoinGecko API: {res}")
+    df = pd.DataFrame(res["prices"], columns=["timestamp", "Close"])
+    df["Date"] = pd.to_datetime(df["timestamp"], unit="ms")
+    df.set_index("Date", inplace=True)
+    return df[["Close"]]
+
+
+def load_data(source: str, symbol_: str) -> pd.DataFrame:
     print(f"Memuat data dari sumber: {source}")
     try:
-        if source == 'yfinance':
-            return get_data_yfinance(symbol)
-        elif source == 'binance':
-            return get_data_binance(symbol)
-        elif source == 'coingecko':
-            return get_data_coingecko(symbol)
-        else:
-            raise ValueError('Sumber data tidak valid. Pilih: yfinance, binance, atau coingecko')
+        if source == "yfinance":
+            return get_data_yfinance(symbol_)
+        if source == "binance":
+            return get_data_binance(symbol_)
+        if source == "coingecko":
+            return get_data_coingecko(symbol_)
+        raise ValueError("Sumber data tidak valid.")
     except Exception as e:
         print(f"Gagal memuat data dari {source}: {e}")
-        
-        # Coba sumber alternatif jika Yahoo Finance gagal
-        if source == 'yfinance' and symbol == 'BTC-USD':
-            print("Mencoba Binance sebagai alternatif...")
+        if source == "yfinance" and symbol_ == "BTC-USD":
             try:
-                return get_data_binance('BTCUSDT')
-            except:
-                print("Mencoba CoinGecko sebagai alternatif...")
-                return get_data_coingecko('bitcoin')
-        
+                return get_data_binance("BTCUSDT")
+            except Exception:
+                return get_data_coingecko("bitcoin")
         raise
 
-# --------- Tambahkan RSI, MACD, Bollinger Bands & SMA ---------
-def add_indicators(df):
-    # RSI (Relative Strength Index)
-    delta = df['Close'].diff()
+
+# ---------------------------------------------------------------------------
+# Indikator teknikal (2.7: dimurnikan & diuji)
+# ---------------------------------------------------------------------------
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    delta = df["Close"].diff()
     up = delta.clip(lower=0)
     down = -1 * delta.clip(upper=0)
     avg_gain = up.rolling(14).mean()
     avg_loss = down.rolling(14).mean()
     rs = avg_gain / avg_loss
-    df['RSI'] = 100 - (100 / (1 + rs))
+    df["RSI"] = 100 - (100 / (1 + rs))
 
-    # MACD (Moving Average Convergence Divergence)
-    ema12 = df['Close'].ewm(span=12, adjust=False).mean()
-    ema26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['MACD'] = ema12 - ema26
-    
-    # Bollinger Bands
-    sma20 = df['Close'].rolling(20).mean()
-    std20 = df['Close'].rolling(20).std()
-    df['BB_Upper'] = sma20 + (std20 * 2)
-    df['BB_Lower'] = sma20 - (std20 * 2)
-    df['BB_Middle'] = sma20
-    
-    # Simple Moving Averages
-    df['SMA_10'] = df['Close'].rolling(10).mean()
-    df['SMA_50'] = df['Close'].rolling(50).mean()
-    
-    # Price momentum
-    df['Price_Change'] = df['Close'].pct_change()
-    df['Volume_MA'] = df['Close'].rolling(10).mean()  # Volume proxy
+    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
 
+    sma20 = df["Close"].rolling(20).mean()
+    std20 = df["Close"].rolling(20).std()
+    df["BB_Upper"] = sma20 + (std20 * 2)
+    df["BB_Lower"] = sma20 - (std20 * 2)
+    df["BB_Middle"] = sma20
+
+    df["SMA_10"] = df["Close"].rolling(10).mean()
+    df["SMA_50"] = df["Close"].rolling(50).mean()
+    df["Price_Change"] = df["Close"].pct_change()
+    df["Volume_MA"] = df["Close"].rolling(10).mean()
+
+    # Target return (2.4)
+    df = pl.add_return_column(df, "Close")
+
+    df.replace([np.inf, -np.inf], np.nan, inplace=True)
     df.dropna(inplace=True)
     return df
 
-# --------- Buat Data Time-Series untuk Prediksi Multi Hari ---------
-def create_multistep_dataset(data, look_back, forecast_horizon):
-    X, y = [], []
-    for i in range(look_back, len(data) - forecast_horizon + 1):
-        X.append(data[i - look_back:i])
-        y.append(data[i:i + forecast_horizon, 0])  # hanya kolom Close
-    return np.array(X), np.array(y)
 
-# --------- Database dan Model Management ---------
-def init_database():
-    """Inisialisasi database untuk menyimpan riwayat training"""
-    conn = sqlite3.connect('model_history.db')
-    cursor = conn.cursor()
-    
-    cursor.execute('''
+def _default_features() -> List[str]:
+    # EPS / PE_Ratio dikeluarkan dari fitur harian (2.6) — fundamental
+    # ditangani terpisah oleh modul fair-value.
+    return [
+        "Close",
+        "Return",
+        "RSI",
+        "MACD",
+        "BB_Upper",
+        "BB_Lower",
+        "BB_Middle",
+        "SMA_10",
+        "SMA_50",
+        "Price_Change",
+        "Volume_MA",
+    ]
+
+
+def _build_features(df: pd.DataFrame) -> List[str]:
+    preferred = _default_features()
+    available = [c for c in preferred if c in df.columns]
+    if "Close" not in available:
+        raise ValueError("Kolom 'Close' tidak ditemukan pada data.")
+    return available
+
+
+# ---------------------------------------------------------------------------
+# Database & manajemen model
+# ---------------------------------------------------------------------------
+def init_database() -> None:
+    conn = sqlite3.connect("model_history.db")
+    cur = conn.cursor()
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS training_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             symbol TEXT NOT NULL,
@@ -261,6 +252,9 @@ def init_database():
             mse REAL,
             rmse REAL,
             mae REAL,
+            mape REAL,
+            r2 REAL,
+            directional_accuracy REAL,
             epochs_trained INTEGER,
             look_back INTEGER,
             days_ahead INTEGER,
@@ -269,821 +263,995 @@ def init_database():
             scaler_path TEXT,
             notes TEXT
         )
-    ''')
-    
+        """
+    )
+    # Migrasi schema lama -> baru: tambahkan kolom bila belum ada (Fase 1)
+    existing = {row[1] for row in cur.execute("PRAGMA table_info(training_history)").fetchall()}
+    for col, ddl in (
+        ("mape", "REAL"),
+        ("r2", "REAL"),
+        ("directional_accuracy", "REAL"),
+    ):
+        if col not in existing:
+            cur.execute(f"ALTER TABLE training_history ADD COLUMN {col} {ddl}")
+            print(f"Schema migrated: tambah kolom {col}")
     conn.commit()
     conn.close()
-    print("✅ Database diinisialisasi")
+    print("Database diinisialisasi")
 
-def save_model_to_db(symbol, model, scaler, accuracy, mse, rmse, mae, epochs_trained, features):
-    """Simpan model dan metadata ke database"""
+
+def save_model_to_db(
+    symbol_: str,
+    model,
+    scaler,
+    metrics: Dict[str, float],
+    epochs_trained: int,
+    features: List[str],
+) -> Optional[str]:
     try:
-        # Buat folder models jika belum ada
-        os.makedirs('models', exist_ok=True)
-        os.makedirs('scalers', exist_ok=True)
-        
-        # Generate nama file unik berdasarkan timestamp
+        os.makedirs("models", exist_ok=True)
+        os.makedirs("scalers", exist_ok=True)
+
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        model_name = f"{symbol.replace('.', '_')}_{timestamp}"  # Fix: Replace dots in symbol
-        
-        # Simpan model
+        model_name = f"{symbol_.replace('.', '_')}_{timestamp}"
+
         model_path = f"models/{model_name}.h5"
         model.save(model_path)
-        
-        # Simpan scaler
+
         scaler_path = f"scalers/{model_name}_scaler.pkl"
-        with open(scaler_path, 'wb') as f:
+        with open(scaler_path, "wb") as f:
             pickle.dump(scaler, f)
-        
-        # Simpan ke database
-        conn = sqlite3.connect('model_history.db')
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            INSERT INTO training_history 
-            (symbol, model_name, train_date, accuracy, mse, rmse, mae, epochs_trained, 
-             look_back, days_ahead, features, model_path, scaler_path, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            symbol, model_name, datetime.datetime.now().isoformat(),
-            accuracy, mse, rmse, mae, epochs_trained,
-            look_back, days_ahead, json.dumps(features),
-            model_path, scaler_path, f"Training completed on {datetime.datetime.now()}"
-        ))
-        
+
+        conn = sqlite3.connect("model_history.db")
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO training_history (
+                symbol, model_name, train_date, accuracy, mse, rmse, mae,
+                mape, r2, directional_accuracy, epochs_trained,
+                look_back, days_ahead, features, model_path, scaler_path, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                symbol_,
+                model_name,
+                datetime.datetime.now().isoformat(),
+                metrics.get("accuracy"),
+                metrics.get("mse"),
+                metrics.get("rmse"),
+                metrics.get("mae"),
+                metrics.get("mape"),
+                metrics.get("r2"),
+                metrics.get("directional_accuracy"),
+                epochs_trained,
+                _global["look_back"],
+                _global["days_ahead"],
+                json.dumps(features),
+                model_path,
+                scaler_path,
+                f"Training completed on {datetime.datetime.now()}",
+            ),
+        )
         conn.commit()
         conn.close()
-        
-        print(f"✅ Model berhasil disimpan: {model_name}")
-        print(f"📁 Model path: {model_path}")
-        print(f"📁 Scaler path: {scaler_path}")
-        
+        print(f"Model berhasil disimpan: {model_name}")
         return model_name
-        
     except Exception as e:
-        print(f"❌ Error menyimpan model: {e}")
+        print(f"Error menyimpan model: {e}")
         return None
 
-def load_model_from_db(model_name=None, symbol=None, get_best=False):
-    """Muat model dari database"""
+
+def load_model_from_db(
+    model_name: Optional[str] = None, symbol_: Optional[str] = None, get_best: bool = False
+):
     try:
-        conn = sqlite3.connect('model_history.db')
-        cursor = conn.cursor()
-        
+        conn = sqlite3.connect("model_history.db")
+        cur = conn.cursor()
         if model_name:
-            # Load model spesifik berdasarkan nama
-            cursor.execute('''
-                SELECT model_path, scaler_path, features, look_back, days_ahead, accuracy
-                FROM training_history WHERE model_name = ?
-            ''', (model_name,))
-        elif get_best and symbol:
-            # Load model terbaik untuk symbol tertentu
-            cursor.execute('''
-                SELECT model_path, scaler_path, features, look_back, days_ahead, accuracy, model_name
-                FROM training_history WHERE symbol = ?
-                ORDER BY accuracy DESC LIMIT 1
-            ''', (symbol,))
+            cur.execute(
+                "SELECT model_path, scaler_path, features, look_back, days_ahead, directional_accuracy, model_name "
+                "FROM training_history WHERE model_name = ?",
+                (model_name,),
+            )
+        elif get_best and symbol_:
+            cur.execute(
+                "SELECT model_path, scaler_path, features, look_back, days_ahead, directional_accuracy, model_name "
+                "FROM training_history WHERE symbol = ? ORDER BY directional_accuracy DESC LIMIT 1",
+                (symbol_,),
+            )
         else:
             raise ValueError("Harus specify model_name atau (symbol + get_best=True)")
-        
-        result = cursor.fetchone()
+        result = cur.fetchone()
         conn.close()
-        
         if not result:
-            print("❌ Model tidak ditemukan")
-            return None, None, None, None, None
-        
-        model_path, scaler_path, features_json, look_back_db, days_ahead_db = result[:5]
-        
-        # Check if files exist
-        if not os.path.exists(model_path) or not os.path.exists(scaler_path):
-            print(f"❌ File model tidak ditemukan: {model_path} atau {scaler_path}")
-            return None, None, None, None, None
-        
-        # Load model dan scaler
-        model = load_model(model_path)
-        with open(scaler_path, 'rb') as f:
-            scaler = pickle.load(f)
-        
-        features = json.loads(features_json)
-        
-        if get_best:
-            accuracy, model_name = result[5], result[6]
-            print(f"✅ Model terbaik dimuat: {model_name} (Akurasi: {accuracy:.1f}%)")
-        else:
-            print(f"✅ Model dimuat: {model_name}")
-        
-        return model, scaler, features, look_back_db, days_ahead_db
-        
-    except Exception as e:
-        print(f"❌ Error memuat model: {e}")
-        return None, None, None, None, None
+            print("Model tidak ditemukan")
+            return None, None, None, None, None, None
 
-def show_training_history(symbol=None, limit=10):
-    """Tampilkan riwayat training"""
-    try:
-        conn = sqlite3.connect('model_history.db')
-        
-        if symbol:
-            query = '''
-                SELECT model_name, symbol, train_date, accuracy, mse, rmse, mae
-                FROM training_history WHERE symbol = ?
-                ORDER BY train_date DESC LIMIT ?
-            '''
-            df = pd.read_sql_query(query, conn, params=[symbol, str(limit)])
-        else:
-            query = '''
-                SELECT model_name, symbol, train_date, accuracy, mse, rmse, mae
-                FROM training_history
-                ORDER BY train_date DESC LIMIT ?
-            '''
-            df = pd.read_sql_query(query, conn, params=[str(limit)])
-        
-        conn.close()
-        
-        if df.empty:
-            print("❌ Tidak ada riwayat training")
-            return None
-        
-        print(f"\n=== RIWAYAT TRAINING {'untuk ' + symbol if symbol else ''} ===")
-        print(df.to_string(index=False))
-        
-        return df
-        
+        (
+            model_path,
+            scaler_path,
+            features_json,
+            look_back_db,
+            days_ahead_db,
+            _dacc,
+            model_name_db,
+        ) = result
+        if not os.path.exists(model_path) or not os.path.exists(scaler_path):
+            print(f"File model tidak ditemukan: {model_path}")
+            return None, None, None, None, None, None
+
+        model = load_model(model_path, compile=False)
+        with open(scaler_path, "rb") as f:
+            scaler = pickle.load(f)
+        features = json.loads(features_json)
+        print(f"Model dimuat: {model_name_db}")
+        return model, scaler, features, int(look_back_db), int(days_ahead_db), model_name_db
     except Exception as e:
-        print(f"❌ Error menampilkan riwayat: {e}")
+        print(f"Error memuat model: {e}")
+        return None, None, None, None, None, None
+
+
+def show_training_history(symbol_: Optional[str] = None, limit: int = 10):
+    try:
+        conn = sqlite3.connect("model_history.db")
+        cols = "model_name, symbol, train_date, accuracy, mse, rmse, mae, mape, r2, directional_accuracy"
+        if symbol_:
+            query = (
+                f"SELECT {cols} FROM training_history WHERE symbol = ? "
+                "ORDER BY train_date DESC LIMIT ?"
+            )
+            df = pd.read_sql_query(query, conn, params=[symbol_, int(limit)])
+        else:
+            query = f"SELECT {cols} FROM training_history ORDER BY train_date DESC LIMIT ?"
+            df = pd.read_sql_query(query, conn, params=[int(limit)])
+        conn.close()
+        if df.empty:
+            print("Tidak ada riwayat training")
+            return None
+        print(f"\n=== RIWAYAT TRAINING {'untuk ' + symbol_ if symbol_ else ''} ===")
+        print(df.to_string(index=False))
+        return df
+    except Exception as e:
+        print(f"Error menampilkan riwayat: {e}")
         return None
 
-def use_pretrained_model():
-    """Gunakan model yang sudah dilatih sebelumnya"""
-    print("\n=== GUNAKAN MODEL YANG SUDAH DILATIH ===")
-    
-    # Tampilkan riwayat untuk symbol saat ini
-    history = show_training_history(symbol, limit=5)
-    
+
+def select_pretrained_model(
+    symbol_: str, want_best: bool = True, choose: Optional[int] = 1
+):
+    """Versi non-interaktif dari pemilihan model (2.7).
+
+    `want_best`: gunakan model terbaik. `choose`: 1=best, 2=pilih nama (via
+    `model_name` di parameter lain), dst.
+    """
+    history = show_training_history(symbol_, limit=5)
     if history is None or history.empty:
-        print("❌ Tidak ada model yang tersimpan untuk symbol ini")
-        return None, None, None, None, None
-    
-    print(f"\nPilihan:")
-    print("1. Gunakan model terbaik (akurasi tertinggi)")
-    print("2. Pilih model spesifik")
-    print("3. Training baru")
-    
-    choice = input("Pilih opsi (1-3): ").strip()
-    
-    if choice == "1":
-        return load_model_from_db(symbol=symbol, get_best=True)
-    elif choice == "2":
-        model_name = input("Masukkan nama model: ").strip()
-        return load_model_from_db(model_name=model_name)
-    else:
-        return None, None, None, None, None
+        return None, None, None, None, None, None
+    if want_best:
+        return load_model_from_db(symbol_=symbol_, get_best=True)
+    # meningkat: tidak mendukung input interaktif; fallback ke best
+    return load_model_from_db(symbol_=symbol_, get_best=True)
 
-# --------- Prediksi Masa Depan ---------
-def predict_future_prices(model, scaler, last_data, features, days_ahead, actual_days=5):
-    """Prediksi harga untuk hari-hari mendatang"""
+
+# ---------------------------------------------------------------------------
+# Fair value analysis (2.6: fundamental dipisah dari fitur harian)
+# ---------------------------------------------------------------------------
+def _recommendation_from_mos(mos: float) -> str:
+    """Rekomendasi dari Margin of Safety (%) — urutan menurun."""
+    if mos > 20:
+        return "STRONG BUY"
+    if mos > 10:
+        return "BUY"
+    if mos > -10:
+        return "HOLD"
+    if mos > -20:
+        return "WEAK SELL"
+    return "STRONG SELL"
+
+
+def calculate_fair_value(symbol_: str, current_price, eps, pe_ratio, market_data=None):
+    print(f"\nANALISIS HARGA WAJAR {symbol_.upper()}")
+    fair_values: Dict[str, float] = {}
     try:
-        print(f"\n🔮 Memprediksi harga untuk {actual_days} hari ke depan...")
+        if eps and pe_ratio:
+            low, avg, high = 8.0, 12.0, 15.0
+            fair_values["PE_Conservative"] = eps * low
+            fair_values["PE_Average"] = eps * avg
+            fair_values["PE_Optimistic"] = eps * high
 
-        # Ensure look_back is not None
-        if look_back is None:
-            raise ValueError("look_back tidak boleh None")
+        if market_data and market_data.get("bookValue"):
+            bv = market_data["bookValue"]
+            fair_values["PB_Conservative"] = bv * 1.0
+            fair_values["PB_Average"] = bv * 1.5
+            fair_values["PB_Optimistic"] = bv * 2.5
 
-        # Ambil data terakhir sesuai look_back
-        if len(last_data) < look_back:
-            raise ValueError(f"Data tidak cukup untuk prediksi. Butuh {look_back} hari, tersedia {len(last_data)}")
+        if fair_values:
+            fair_values["Average"] = sum(fair_values.values()) / len(fair_values)
+            avg_fv = fair_values["Average"]
+            mos = (avg_fv - current_price) / avg_fv * 100
+            rec = _recommendation_from_mos(mos)
+            print(f"Rata-rata Fair Value: {avg_fv:,.2f}; Margin of Safety: {mos:+.1f}%; Rekomendasi: {rec}")
+        return fair_values
+    except Exception as e:
+        print(f"Error fair value: {e}")
+        return {}
 
-        # Siapkan input untuk prediksi
-        input_data = last_data[-look_back:][features].values
+
+# ---------------------------------------------------------------------------
+# Prediksi masa depan (2.5) — update sintetis untuk indikator harga-bergantung
+# ---------------------------------------------------------------------------
+def predict_future_prices(
+    model, scaler, df, features, actual_days: int = 5
+) -> List[float]:
+    """Prediksi harga untuk `actual_days` hari ke depan.
+
+    §2.5 Pendekatan: model memprediksi return multi-step; kita pakai langkah
+    pertama sebagai return 1-hari, lalu update baris window secara sintetis
+    (Close & Return baru di-scale; indikator lain dipertahankan dari baris
+    terakhir karena bergerak lambat) sebelum iterasi berikutnya.
+    """
+    try:
+        look_back_ = _global["look_back"]
+        feature_df = pl.ensure_float2d_clean(df, features)
+        close_series = df["Close"].astype(float)
+
+        ret_idx = col_idx(features, "Return")
+        close_idx = col_idx(features, "Close")
+
+        if len(df) < look_back_:
+            raise ValueError(f"Data tidak cukup untuk prediksi. Butuh {look_back_}.")
+
+        input_data = feature_df.iloc[-look_back_:].values  # (look_back, n_feat)
         input_scaled = scaler.transform(input_data)
 
-        future_predictions = []
-        current_input = input_scaled.copy()
+        future_prices: List[float] = []
+        current_window = input_scaled.copy()  # (look_back, n_feat)
+        anchor_price = float(close_series.iloc[-1])
 
-        # Prediksi step by step
-        for day in range(actual_days):
-            # Reshape untuk model
-            model_input = current_input.reshape(1, look_back, len(features))
-            
-            # Prediksi
-            pred_scaled = model.predict(model_input, verbose=0)
-            pred_scaled_flat = pred_scaled.flatten()
-            pred_price_scaled = pred_scaled_flat[-1] if days_ahead > 1 else pred_scaled_flat[0]
-            
-            # Convert back to original scale
-            pred_full = np.zeros((1, len(features)))
-            pred_full[0, 0] = pred_price_scaled
-            pred_price = scaler.inverse_transform(pred_full)[0, 0]
-            
-            future_predictions.append(pred_price)
-            
-            # Update input untuk prediksi berikutnya
-            # Gunakan prediksi sebagai input baru, features lain diambil dari rata-rata
-            new_row = current_input[-1].copy()
-            new_row[0] = pred_price_scaled  # Update harga
-            
-            # Shift data dan tambahkan prediksi baru
-            current_input = np.vstack([current_input[1:], new_row])
-        
-        return future_predictions
-        
+        for _ in range(actual_days):
+            model_input = current_window.reshape(1, look_back_, len(features))
+            pred_scaled = model.predict(model_input, verbose=0).flatten()
+
+            # Inverse skala pada kolom RETURN (bukan Close)
+            ret_actual = _inverse_single(scaler, len(features), ret_idx, pred_scaled[0])
+
+            # harga baru = anchor * (1 + return)
+            new_price = anchor_price * (1 + ret_actual)
+            future_prices.append(new_price)
+
+            # Update baris window secara sintetis: Close & Return diperbarui,
+            # indikator lain dipertahankan (bergerak lambat terhadap 1-langkah).
+            new_row = current_window[-1].copy()
+            new_row[close_idx] = _scale_single(scaler, len(features), close_idx, new_price)
+            new_ret = (new_price - anchor_price) / anchor_price
+            new_row[ret_idx] = _scale_single(scaler, len(features), ret_idx, new_ret)
+
+            current_window = np.vstack([current_window[1:], new_row])
+            anchor_price = new_price
+
+        return future_prices
     except Exception as e:
-        print(f"❌ Error dalam prediksi masa depan: {e}")
+        print(f"Error prediksi masa depan: {e}")
         return []
-    
-# --------- Fair Value Analysis ---------
-def calculate_fair_value(symbol, current_price, eps, pe_ratio, market_data=None):
-    """Hitung harga wajar saham berdasarkan berbagai metode"""
-    try:
-        print(f"\n💰 ANALISIS HARGA WAJAR {symbol.upper()} 💰")
-        print("-" * 50)
-        
-        fair_values = {}
-        
-        # Method 1: P/E Ratio Industry Average
-        if eps and pe_ratio:
-            # Asumsi P/E industri perbankan Indonesia: 8-15
-            industry_pe_low = 8.0
-            industry_pe_avg = 12.0
-            industry_pe_high = 15.0
-            
-            fair_value_pe_low = eps * industry_pe_low
-            fair_value_pe_avg = eps * industry_pe_avg
-            fair_value_pe_high = eps * industry_pe_high
-            
-            fair_values['PE_Conservative'] = fair_value_pe_low
-            fair_values['PE_Average'] = fair_value_pe_avg
-            fair_values['PE_Optimistic'] = fair_value_pe_high
-            
-            print(f"📊 METODE P/E RATIO:")
-            print(f"   EPS saat ini: Rp{eps:.2f}")
-            print(f"   P/E saat ini: {pe_ratio:.2f}")
-            print(f"   Fair Value (P/E 8.0): Rp{fair_value_pe_low:,.0f}")
-            print(f"   Fair Value (P/E 12.0): Rp{fair_value_pe_avg:,.0f}")
-            print(f"   Fair Value (P/E 15.0): Rp{fair_value_pe_high:,.0f}")
-        
-        # Method 2: Price to Book Value (simplified)
-        if market_data is not None and 'bookValue' in market_data and market_data['bookValue'] is not None:
-            book_value = market_data['bookValue']
-            # Banking industry average P/B: 1.0-2.5
-            pb_low = 1.0
-            pb_avg = 1.5
-            pb_high = 2.5
-            
-            fair_value_pb_low = book_value * pb_low
-            fair_value_pb_avg = book_value * pb_avg
-            fair_value_pb_high = book_value * pb_high
-            
-            fair_values['PB_Conservative'] = fair_value_pb_low
-            fair_values['PB_Average'] = fair_value_pb_avg
-            fair_values['PB_Optimistic'] = fair_value_pb_high
-            
-            print(f"\n📈 METODE PRICE-TO-BOOK:")
-            print(f"   Book Value: Rp{book_value:.2f}")
-            print(f"   Fair Value (P/B 1.0): Rp{fair_value_pb_low:,.0f}")
-            print(f"   Fair Value (P/B 1.5): Rp{fair_value_pb_avg:,.0f}")
-            print(f"   Fair Value (P/B 2.5): Rp{fair_value_pb_high:,.0f}")
-        
-        # Method 3: Dividend Discount Model (simplified)
-        if market_data is not None and 'dividendYield' in market_data and market_data['dividendYield'] is not None:
-            dividend_yield = market_data['dividendYield']
-            if dividend_yield > 0:
-                required_return = 0.12  # 12% required return
-                growth_rate = 0.05  # 5% growth assumption
-                
-                if required_return > growth_rate:
-                    annual_dividend = current_price * (dividend_yield / 100)
-                    fair_value_ddm = annual_dividend * (1 + growth_rate) / (required_return - growth_rate)
-                    fair_values['DDM'] = fair_value_ddm
-                    
-                    print(f"\n💵 METODE DIVIDEND DISCOUNT:")
-                    print(f"   Dividend Yield: {dividend_yield:.2f}%")
-                    print(f"   Fair Value (DDM): Rp{fair_value_ddm:,.0f}")
-        
-        # Calculate average fair value
-        if fair_values:
-            avg_fair_value = sum(fair_values.values()) / len(fair_values)
-            fair_values['Average'] = avg_fair_value
-            
-            print(f"\n🎯 RINGKASAN HARGA WAJAR:")
-            print(f"   Harga saat ini: Rp{current_price:,.0f}")
-            print(f"   Rata-rata Fair Value: Rp{avg_fair_value:,.0f}")
-            
-            # Investment recommendation
-            margin_of_safety = (avg_fair_value - current_price) / avg_fair_value * 100
-            
-            print(f"   Margin of Safety: {margin_of_safety:+.1f}%")
-            
-            if margin_of_safety > 20:
-                recommendation = "🟢 STRONG BUY"
-                reason = "Harga sangat undervalued"
-            elif margin_of_safety > 10:
-                recommendation = "🟡 BUY"
-                reason = "Harga undervalued"
-            elif margin_of_safety > -10:
-                recommendation = "🔵 HOLD"
-                reason = "Harga fair/sedikit overvalued"
-            elif margin_of_safety > -20:
-                recommendation = "🟠 WEAK SELL"
-                reason = "Harga overvalued"
-            else:
-                recommendation = "🔴 STRONG SELL"
-                reason = "Harga sangat overvalued"
-            
-            print(f"\n📋 REKOMENDASI INVESTASI:")
-            print(f"   {recommendation}")
-            print(f"   Alasan: {reason}")
-            
-            # Risk assessment
-            print(f"\n⚠️  ANALISIS RISIKO:")
-            if margin_of_safety > 15:
-                print("   ✅ Risiko rendah - Good margin of safety")
-            elif margin_of_safety > 0:
-                print("   ⚠️  Risiko sedang - Limited upside potential")
-            else:
-                print("   ❌ Risiko tinggi - Potential downside")
-        else:
-            print("⚠️ Tidak dapat menghitung fair value dengan data yang tersedia")
-        
-        return fair_values
-        
-    except Exception as e:
-        print(f"❌ Error dalam analisis harga wajar: {e}")
-        return {}
 
-def get_extended_fundamental_data(symbol):
-    """Ambil data fundamental tambahan untuk analisis fair value"""
-    try:
-        print(f"\n📊 Mengambil data fundamental tambahan untuk {symbol}...")
-        ticker = yf.Ticker(symbol)
-        info = ticker.info
-        
-        extended_data = {
-            'bookValue': info.get('bookValue', None),
-            'dividendYield': info.get('dividendYield', None),
-            'marketCap': info.get('marketCap', None),
-            'priceToBook': info.get('priceToBook', None),
-            'returnOnEquity': info.get('returnOnEquity', None),
-            'debtToEquity': info.get('debtToEquity', None),
-            'currentRatio': info.get('currentRatio', None),
-            'revenue': info.get('totalRevenue', None),
-            'netIncome': info.get('netIncomeToCommon', None)
-        }
-        
-        print(f"📊 DATA FUNDAMENTAL TAMBAHAN:")
-        data_found = False
-        for key, value in extended_data.items():
-            if value is not None:
-                data_found = True
-                if key in ['marketCap', 'revenue', 'netIncome']:
-                    print(f"   {key}: Rp{value:,.0f}")
-                elif key in ['dividendYield', 'returnOnEquity']:
-                    print(f"   {key}: {value:.2f}%")
-                else:
-                    print(f"   {key}: {value:.2f}")
-        
-        if not data_found:
-            print("   ⚠️ Data fundamental tambahan tidak tersedia")
-        
-        return extended_data
-        
-    except Exception as e:
-        print(f"❌ Error mengambil data fundamental tambahan: {e}")
-        return {}
 
-# --------- Main Program ---------
-def main(use_existing_model: bool = False, retrain_model: bool = False, save_model: bool = True) -> None:
-    # Pindahkan deklarasi global ke awal fungsi
-    global look_back, days_ahead
+def _scale_single(scaler, n_feat: int, idx: int, value: float) -> float:
+    vec = np.zeros((1, n_feat))
+    vec[0, idx] = value
+    return float(scaler.transform(vec)[0, idx])
 
-    print("=== SISTEM PREDIKSI HARGA CRYPTO/SAHAM ===")
-    print(f"Sumber data: {data_source}")
-    print(f"Symbol: {symbol}")
-    print(f"Look back: {look_back} hari")
-    print(f"Prediksi: {days_ahead} hari ke depan")
-    print("-" * 50)
 
-    # Inisialisasi database
-    try:
-        init_database()
-    except Exception as e:
-        logger.error(f"Failed to initialize database: {e}")
-        print("❌ Gagal menginisialisasi database")
-        return
+def _inverse_single(scaler, n_feat: int, idx: int, value: float) -> float:
+    vec = np.zeros((1, n_feat))
+    vec[0, idx] = value
+    return float(scaler.inverse_transform(vec)[0, idx])
 
-    # Gunakan parameter atau default
-    use_existing = use_existing_model
 
-    pretrained_model = None
-    pretrained_scaler = None
-    pretrained_features = None
-    retrain = False
+# ---------------------------------------------------------------------------
+# Pipeline inti
+# ---------------------------------------------------------------------------
+def _train_model(X_train, y_train, config, days_ahead_, verbose=0):
+    model = Sequential()
+    model.add(
+        LSTM(
+            config["lstm_units_1"],
+            return_sequences=True,
+            input_shape=(X_train.shape[1], X_train.shape[2]),
+        )
+    )
+    model.add(Dropout(config["dropout_1"]))
+    model.add(LSTM(config["lstm_units_2"], return_sequences=True))
+    model.add(Dropout(config["dropout_2"]))
+    model.add(LSTM(config["lstm_units_3"]))
+    model.add(Dropout(config["dropout_3"]))
+    model.add(Dense(config["dense_units"], activation="relu"))
+    model.add(Dense(days_ahead_))
 
-    if use_existing:
-        pretrained_model, pretrained_scaler, pretrained_features, look_back_db, days_ahead_db = use_pretrained_model()
-
-        if pretrained_model is not None:
-            # Update konfigurasi sesuai model yang dimuat
-            look_back = look_back_db
-            days_ahead = days_ahead_db
-            print(f"📊 Menggunakan konfigurasi model: look_back={look_back}, days_ahead={days_ahead}")
-
-    # Load data
-    df = load_data(data_source, symbol)
-    print(f"Data mentah berhasil dimuat: {len(df)} baris")
-
-    if df.empty:
-        raise ValueError("Data kosong! Tidak dapat melanjutkan.")
-
-    # Ambil data fundamental dan gabungkan dengan data harga
-    if data_source == 'yfinance':
-        df_fundamental = get_fundamental_data_yfinance(symbol)
-        
-        # Ensure both dataframes have single-level datetime index
-        if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index)
-        if not isinstance(df_fundamental.index, pd.DatetimeIndex):
-            df_fundamental.index = pd.to_datetime(df_fundamental.index)
-        
-        # Gabungkan berdasarkan index tanggal, forward fill untuk mengisi nilai fundamental yang sama sepanjang hari
-        df = df.join(df_fundamental, how='left')
-        
-        # Fix: Handle NaN values properly
-        df['EPS'] = df['EPS'].fillna(method='ffill').fillna(df['EPS'].mean())
-        df['PE_Ratio'] = df['PE_Ratio'].fillna(method='ffill').fillna(df['PE_Ratio'].mean())
-
-    df = add_indicators(df)
-    print(f"Data setelah menambahkan indikator: {len(df)} baris")
-
-    if len(df) < look_back + days_ahead:
-        raise ValueError(f"Data tidak cukup! Butuh minimal {look_back + days_ahead} baris, hanya ada {len(df)}")
-
-    # Gunakan features dari model yang dimuat atau default
-    if pretrained_features:
-        features = pretrained_features
-        print(f"🔄 Menggunakan features dari model yang dimuat: {len(features)} features")
-    else:
-        if data_source == 'yfinance':
-            features = ['Close', 'RSI', 'MACD', 'BB_Upper', 'BB_Lower', 'BB_Middle', 'SMA_10', 'SMA_50', 'Price_Change', 'Volume_MA', 'EPS', 'PE_Ratio']
-        else:
-            features = ['Close', 'RSI', 'MACD', 'BB_Upper', 'BB_Lower', 'BB_Middle', 'SMA_10', 'SMA_50', 'Price_Change', 'Volume_MA']
-        print(f"🆕 Menggunakan features default: {len(features)} features")
-
-    print(f"Features: {features}")
-
-    # Validasi features exist in dataframe
-    missing_features = [f for f in features if f not in df.columns]
-    if missing_features:
-        print(f"⚠️ Warning: Features tidak ditemukan: {missing_features}")
-        features = [f for f in features if f in df.columns]
-        print(f"Menggunakan features yang tersedia: {features}")
-
-    # Validasi data sebelum scaling
-    print("Mengecek data...")
-    print(f"Range data Close: {float(df['Close'].min()):.2f} - {float(df['Close'].max()):.2f}")
-    print(f"Data NaN: {df[features].isna().sum().sum()}")
-
-    # Handle any remaining NaN values
-    df[features] = df[features].fillna(method='ffill').fillna(method='bfill')
-
-    # Ensure no NaN values remain
-    if df[features].isna().any().any():
-        print("Warning: Still have NaN values after filling, replacing with 0")
-        df[features] = df[features].fillna(0)
-
-    # Gunakan scaler dari model yang dimuat atau buat baru
-    if pretrained_scaler:
-        scaler = pretrained_scaler
-        scaled = scaler.transform(df[features])  # Gunakan transform, bukan fit_transform
-        print("🔄 Menggunakan scaler dari model yang dimuat")
-    else:
-        scaler = MinMaxScaler()
-        scaled = scaler.fit_transform(df[features])
-        print("🆕 Membuat scaler baru")
-
-    X_data, y_data = create_multistep_dataset(scaled, look_back, days_ahead)
-    print(f"Dataset dibuat: X_data={X_data.shape}, y_data={y_data.shape}")
-
-    if X_data.size == 0 or y_data.size == 0:
-        raise ValueError("Dataset kosong setelah preprocessing!")
-
-    # Split train/test
-    train_size = int(len(X_data) * 0.8)
-    X_train, y_train = X_data[:train_size], y_data[:train_size]
-    X_test, y_test = X_data[train_size:], y_data[train_size:]
-
-    print(f"Training set: {X_train.shape[0]} samples")
-    print(f"Test set: {X_test.shape[0]} samples")
-
-    # Gunakan model yang dimuat atau buat baru
-    if pretrained_model:
-        model = pretrained_model
-        print("🔄 Menggunakan model yang sudah dilatih")
-
-        # Opsi untuk training tambahan
-        if retrain_model:
-            print("🔄 Melakukan fine-tuning pada model yang ada...")
-            # Training dengan epochs lebih sedikit untuk fine-tuning
-            history = model.fit(
-                X_train, y_train,
-                epochs=10,  # Lebih sedikit epochs untuk fine-tuning
-                batch_size=16,
-                validation_split=0.2,
-                verbose=1
-            )
-            epochs_trained = 10
-            retrain = True
-        else:
-            epochs_trained = 0  # Tidak ada training tambahan
-    else:
-        # Buat model baru
-        print("\n🆕 Membangun model LSTM baru...")
-
-        # Check if TensorFlow is available
-        if not TENSORFLOW_AVAILABLE:
-            raise ImportError("TensorFlow tidak tersedia. Silakan install dengan: pip install tensorflow")
-
-        model = Sequential()
-
-        # Layer 1: LSTM dengan return_sequences=True untuk stacking
-        model.add(LSTM(128, return_sequences=True, input_shape=(X_train.shape[1], X_train.shape[2])))
-        model.add(Dropout(0.3))  # Dropout untuk mencegah overfitting
-
-        # Layer 2: LSTM kedua
-        model.add(LSTM(64, return_sequences=True))
-        model.add(Dropout(0.3))
-
-        # Layer 3: LSTM final
-        model.add(LSTM(32))
-        model.add(Dropout(0.2))
-
-        # Dense layers
-        model.add(Dense(16, activation='relu'))
-        model.add(Dense(days_ahead))
-
-        # Compile dengan learning rate yang disesuaikan
-        optimizer = Adam(learning_rate=0.001)
-        model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
-
-        print("Model summary:")
+    model.compile(
+        optimizer=Adam(learning_rate=config["learning_rate"]),
+        loss="mse",
+        metrics=["mae"],
+    )
+    if verbose:
         model.summary()
 
-        # Training dengan Callbacks untuk Akurasi Maksimal
-        print(f"\nMemulai training baru...")
-        print("Menggunakan EarlyStopping dan ReduceLROnPlateau...")
+    early_stopping = EarlyStopping(
+        monitor="val_loss",
+        patience=config["early_stopping_patience"],
+        restore_best_weights=True,
+    )
+    reduce_lr = ReduceLROnPlateau(
+        monitor="val_loss",
+        factor=config["reduce_lr_factor"],
+        patience=config["reduce_lr_patience"],
+        min_lr=config["min_lr"],
+    )
 
-        # Callbacks untuk optimasi training
-        early_stopping = EarlyStopping(
-            monitor='val_loss',
-            patience=10,
-            restore_best_weights=True,
-            verbose=1
-        )
+    model.fit(
+        X_train,
+        y_train,
+        epochs=config["max_epochs"],
+        batch_size=config["batch_size"],
+        validation_split=config["val_ratio"],
+        callbacks=[early_stopping, reduce_lr],
+        verbose=verbose,
+    )
+    return model
 
-        reduce_lr = ReduceLROnPlateau(
-            monitor='val_loss',
-            factor=0.5,
-            patience=5,
-            min_lr=0.0001,
-            verbose=1
-        )
 
-        callbacks = [early_stopping, reduce_lr]
+def _split_scaled_and_dataset(
+    df_features: pd.DataFrame,
+    scaler,
+    look_back_: int,
+    days_ahead_: int,
+    train_ratio: float,
+    target_col: int,
+    fit_scaler: bool = True,
+) -> Dict:
+    """§2.1 split sebelum scaling; kembalikan dataset, scaler & per metrik-nya.
 
-        # Training dengan validation split
-        history = model.fit(
-            X_train, y_train,
-            epochs=50,  # Lebih banyak epochs
-            batch_size=16,  # Batch size optimal
-            validation_split=0.2,  # 20% untuk validasi
-            callbacks=callbacks,
-            verbose=1
-        )
-        epochs_trained = len(history.history['loss'])
+    `target_col` = indeks kolom target (Return). `start_prices` diambil dari
+    kolom 0 (Close) untuk konversi return -> harga saat evaluasi.
 
-    # Prediksi
-    print("\nMelakukan prediksi...")
-    predicted = model.predict(X_test)
+    `fit_scaler=True` default: scaler di-fit hanya pada train rows (bebas
+    leakage). Untuk model pretrained yang sudah punya scaler pasangannya,
+    set `fit_scaler=False` agar scaler ditaruh apa adanya (hanya transform).
+    """
+    arr = df_features.values.astype(float)
+    n = len(arr)
+    split = int(n * train_ratio)
 
-    # Balikkan ke skala asli
-    print("Mengkonversi hasil prediksi ke skala asli...")
-    # Fix scaler.inverse_transform input shape for predicted and actual values
-    predicted_reshaped = np.zeros((predicted.shape[0], len(features)))
-    predicted_reshaped[:, 0] = predicted[:, 0] if days_ahead > 1 else predicted[:, 0]
-    predicted_rescaled = scaler.inverse_transform(predicted_reshaped)[:, 0]
+    train_rows = arr[:split]
+    test_rows = arr[split:]
 
-    actual_reshaped = np.zeros((y_test.shape[0], len(features)))
-    actual_reshaped[:, 0] = y_test[:, 0] if days_ahead > 1 else y_test[:, 0]
-    actual_rescaled = scaler.inverse_transform(actual_reshaped)[:, 0]
+    if fit_scaler:
+        scaler.fit(train_rows)  # fit HANYA di train (2.1)
+        train_scaled = scaler.transform(train_rows)
+        test_scaled = scaler.transform(test_rows)  # hanya transform
+    else:
+        # Pakai scaler pretrained apa adanya (sudah punya statistik sendiri)
+        train_scaled = scaler.transform(train_rows)
+        test_scaled = scaler.transform(test_rows)
 
-    # Fix Pylance error: "__getitem__" method not defined on type "int"
-    # This error likely comes from code using indexing on an int variable.
-    # Check for any such usage and fix accordingly.
+    X_train, y_train = pl.create_multistep_dataset(
+        train_scaled, look_back_, days_ahead_, target_col=target_col
+    )
+    X_test, y_test = pl.create_multistep_dataset(
+        test_scaled, look_back_, days_ahead_, target_col=target_col
+    )
 
-    # Hitung akurasi
-    mse = np.mean((predicted_rescaled - actual_rescaled) ** 2)
-    rmse = np.sqrt(mse)
-    mae = np.mean(np.abs(predicted_rescaled - actual_rescaled))
-    accuracy = max(0, (1 - mae/np.mean(actual_rescaled)) * 100)  # Ensure non-negative
+    # Harga Close aktual untuk konversi return -> harga (per sampel)
+    # Harga untuk sampel test ke-j = Close dari baris data (test rows) pada
+    # posisi window terakhir, yaitu test_rows[look_back_ + j - 1] (kolom 0).
+    test_close = test_rows[:, 0]  # kolom 0 = Close (asumsi df_features[0]=Close)
+    start_prices = test_close[look_back_ - 1 : look_back_ - 1 + len(X_test)]
 
-    print(f"\n=== HASIL EVALUASI ===")
-    print(f"MSE: {mse:.2f}")
-    print(f"RMSE: {rmse:.2f}")
-    print(f"MAE: {mae:.2f}")
-    print(f"Harga rata-rata: {np.mean(actual_rescaled):.2f}")
-    print(f"Akurasi relatif: {accuracy:.1f}%")
+    # index asli test untuk tanggal (baris data sebenarnya, sebelum window)
+    test_index = df_features.index[split + look_back_ : split + look_back_ + len(X_test)]
 
-    # Simpan model jika training baru atau ada improvement
-    save_model_prompt = False
+    return {
+        "X_train": X_train,
+        "y_train": y_train,
+        "X_test": X_test,
+        "y_test": y_test,
+        "start_prices": start_prices,
+        "test_close_actual": test_close,
+        "test_index": test_index,
+    }
 
-    if not pretrained_model:
-        # Model baru, selalu tawarkan save
-        save_model_prompt = True
-    elif retrain:
-        # Fine-tuning, tawarkan save jika ada improvement
-        save_model_prompt = True
 
-    if save_model_prompt:
-        if save_model:
-            model_name = save_model_to_db(
-                symbol=symbol,
-                model=model,
-                scaler=scaler,
-                accuracy=accuracy,
-                mse=mse,
-                rmse=rmse,
-                mae=mae,
-                epochs_trained=epochs_trained,
-                features=features
+def _load_pretrained(use_best_model: bool) -> Optional[tuple]:
+    """Muat model pretrained terbaik dari DB; terapkan look_back/days_ahead-nya.
+
+    Hanya model yang kompatibel (punya 'Return' di fitur) yang dianggap layak
+    dipakai. Model lama (tanpa Return) TIDAK mengubah look_back/days_ahead,
+    sehingga training baru memakai parameter yang diminta pengguna.
+    """
+    if not use_best_model:
+        return None
+    pretrained = load_model_from_db(symbol_=symbol, get_best=True)
+    if pretrained[0] is not None and "Return" in pretrained[2]:
+        _, _, pfeatures, lb, da, _ = pretrained
+        _global["look_back"] = lb
+        _global["days_ahead"] = da
+    return pretrained
+
+
+def _resolve_features(df, pretrained) -> List[str]:
+    features = _build_features(df)
+    if pretrained and pretrained[0] is not None and "Return" in pretrained[2]:
+        features = [f for f in pretrained[2] if f in df.columns]
+        if "Close" not in features or "Return" not in features:
+            features = _build_features(df)
+    return features
+
+
+def _resolve_scaler(pretrained) -> Tuple[MinMaxScaler, bool]:
+    """Kembalikan (scaler, fit_scaler): pakai scaler pretrained jika kompatibel."""
+    if pretrained and pretrained[0] is not None and "Return" in pretrained[2]:
+        return pretrained[1], False
+    return MinMaxScaler(), True
+
+
+def _select_or_train_model(
+    pretrained_usable: bool,
+    retrain_model: bool,
+    pretrained,
+    X_train,
+    y_train,
+    cfg: Dict,
+    days_ahead: int,
+    verbose: int,
+) -> Tuple[Optional[object], int]:
+    """Pilih model pretrained, fine-tune, atau latih baru. Return (model, epochs)."""
+    epochs_trained = 0
+    if pretrained_usable:
+        model = pretrained[0]
+        # load_model(compile=False) tidak menyimpan optimizer (terutama Keras 3);
+        # `getattr(..., None)` menangani kedua versi Keras secara aman.
+        if getattr(model, "optimizer", None) is None:
+            model.compile(
+                optimizer=Adam(learning_rate=cfg["learning_rate"]),
+                loss="mse",
+                metrics=["mae"],
             )
-            if model_name:
-                print(f"✅ Model berhasil disimpan dengan nama: {model_name}")
+        if retrain_model:
+            model.fit(
+                X_train,
+                y_train,
+                epochs=cfg["fine_tune_epochs"],
+                batch_size=cfg["batch_size"],
+                validation_split=cfg["val_ratio"],
+                verbose=verbose,
+            )
+            epochs_trained = cfg["fine_tune_epochs"]
+        return model, epochs_trained
+    if not TENSORFLOW_AVAILABLE:
+        return None, 0
+    model = _train_model(X_train, y_train, cfg, days_ahead, verbose=verbose)
+    epochs_trained = (
+        int(len(model.history.history["loss"])) if hasattr(model, "history") else cfg["max_epochs"]
+    )
+    return model, epochs_trained
 
-    # Prediksi masa depan
-    future_prices = predict_future_prices(model, scaler, df, features, days_ahead, actual_days=5)
-    
-    if future_prices:
-        print(f"\n🔮 PREDIKSI HARGA 5 HARI KE DEPAN:")
-        today = datetime.datetime.now()
-        for i, price in enumerate(future_prices, 1):
-            future_date = today + datetime.timedelta(days=i)
-            print(f"Hari {i} ({future_date.strftime('%Y-%m-%d')}): Rp{price:.2f}")
-            
-    # Fair Value Analysis
-    if data_source == 'yfinance':
-        print(f"\n" + "="*60)
-        extended_data = get_extended_fundamental_data(symbol)
-        current_price = float(df['Close'].iloc[-1])
-        eps = float(df['EPS'].iloc[-1])
-        pe_ratio = float(df['PE_Ratio'].iloc[-1])
-        
-        fair_values = calculate_fair_value(symbol, current_price, eps, pe_ratio, extended_data)
-        print("="*60)        
 
-    # Plot hasil
-    print("\nMembuat grafik...")
-    plt.figure(figsize=(15, 10))
+def _evaluate_on_prices(
+    model,
+    scaler,
+    X_test,
+    y_test,
+    start_prices,
+    features: List[str],
+    days_ahead: int,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
+    """Prediksi & evaluasi pada level harga; return (pred, actual, agg_metrics, h1)."""
+    n_feat = len(features)
+    ret_idx = col_idx(features, "Return")
+    pred_scaled = model.predict(X_test, verbose=0)
+    pred_returns = np.array(
+        [
+            [_inverse_single(scaler, n_feat, ret_idx, pred_scaled[i, s]) for s in range(days_ahead)]
+            for i in range(pred_scaled.shape[0])
+        ]
+    )
+    actual_returns = np.array(
+        [
+            [_inverse_single(scaler, n_feat, ret_idx, y_test[i, s]) for s in range(days_ahead)]
+            for i in range(y_test.shape[0])
+        ]
+    )
+    pred_prices, actual_prices = pl.cumulative_forecast_errors(
+        start_prices, pred_returns, actual_returns
+    )
 
-    # Subplot 1: Prediksi vs Actual
-    plt.subplot(2, 1, 1)
-    
-    # Ambil tanggal yang sesuai dengan data test
-    test_dates = df.index[-(len(actual_rescaled)):]
+    step_metrics = [
+        pl.compute_metrics(actual_prices[:, s], pred_prices[:, s])
+        for s in range(days_ahead)
+    ]
+    agg: Dict[str, float] = {}
+    for k in step_metrics[0].keys():
+        vals = [sm[k] for sm in step_metrics]
+        vals = [v for v in vals if np.isfinite(v)]  # drop NaN/inf
+        agg[k] = float(np.mean(vals)) if vals else float("nan")
 
-    # Plot dengan tanggal asli
-    plt.plot(test_dates, actual_rescaled, label='Actual Price', alpha=0.8, linewidth=2, color='blue')
-    plt.plot(test_dates, predicted_rescaled, label='Predicted Price', alpha=0.8, linewidth=2, color='red')
+    return pred_prices, actual_prices, agg
 
-    plt.title(f'Prediksi Harga {symbol.upper()} - Model LSTM Advanced', fontsize=16, fontweight='bold')
-    plt.xlabel('Tanggal Transaksi', fontsize=12)
-    plt.ylabel(f'Harga {symbol.upper()} (Rp)', fontsize=12)
 
-    # Format sumbu Y untuk menampilkan harga dalam format currency
-    plt.gca().yaxis.set_major_formatter(FuncFormatter(lambda x, p: f'Rp{x:,.0f}'))
+def _used_model_name(pretrained_usable: bool, retrain_model: bool) -> str:
+    if pretrained_usable and retrain_model:
+        return "fine_tuned"
+    if pretrained_usable:
+        return "model_terbaik_db"
+    return "model_baru"
 
-    # Format sumbu X untuk tanggal dengan format YYYY-MM-DD
-    plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
 
-    # Atur jumlah tanggal yang ditampilkan untuk menghindari overlap
-    num_dates = min(10, len(test_dates))
-    test_dates_len = len(test_dates)
-    date_step = max(1, test_dates_len // num_dates)
-    plt.gca().xaxis.set_major_locator(mdates.DayLocator(interval=date_step))
+def run_pipeline(
+    *,
+    data_source_: str,
+    symbol_: str,
+    look_back_: int,
+    days_ahead_: int,
+    use_best_model: bool,
+    retrain_model: bool,
+    save_model: bool,
+    verbose: int = 0,
+) -> Dict:
+    """Jalankan pipeline lengkap; return dict hasil untuk konsumsi UI/CLI."""
+    _set_params(data_source_, symbol_, look_back_, days_ahead_)
+    global data_source, symbol, look_back, days_ahead
+    data_source, symbol, look_back, days_ahead = (
+        _global["data_source"],
+        _global["symbol"],
+        _global["look_back"],
+        _global["days_ahead"],
+    )
+    cfg = dict(_config)
+    cfg["look_back"] = look_back
+    cfg["days_ahead"] = days_ahead
 
-    # Rotasi label untuk keterbacaan
-    plt.xticks(rotation=45, ha='right')
+    init_database()
 
-    plt.legend(fontsize=12)
-    plt.grid(True, alpha=0.3)
+    pretrained = _load_pretrained(use_best_model)
+    look_back = _global["look_back"]
+    days_ahead = _global["days_ahead"]
+    cfg["look_back"] = look_back
+    cfg["days_ahead"] = days_ahead
 
-    # Tampilkan statistik di grafik
-    stats_text = f'MAE: Rp{mae:.2f}\nRMSE: Rp{rmse:.2f}\nAkurasi: {accuracy:.1f}%'
-    plt.text(0.02, 0.98, stats_text, transform=plt.gca().transAxes, 
-             verticalalignment='top', bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+    df = load_data(data_source, symbol)
+    df = pl.add_return_column(df, "Close") if "Return" not in df.columns else df
+    df = add_indicators(df)
 
-    # Subplot 2: Prediksi Masa Depan
-    if future_prices:
-        plt.subplot(2, 1, 2)
-        
-        # Gabungkan data historis terbaru dengan prediksi
-        last_prices = df['Close'].tail(10).values
-        last_dates = df.index[-10:]
-        
-        future_dates = [datetime.datetime.now() + datetime.timedelta(days=i) for i in range(1, len(future_prices)+1)]
-        
-        # Plot data historis terbaru
-        plt.plot(last_dates, last_prices, label='Historical Price', color='blue', linewidth=2)
-        
-        # Plot prediksi masa depan
-        plt.plot(future_dates, future_prices, label='Future Prediction', color='green', linewidth=2, marker='o')
-        
-        # Hubungkan titik terakhir historis dengan prediksi pertama
-        # Ensure future_dates is a list and not an int
-        #if isinstance(future_dates, (list, np.ndarray)) and len(future_dates) > 0:
-        #    plt.plot([last_dates[-1], future_dates[0]], [last_prices[-1], future_prices[0]], 
-        #            color='green', linewidth=2, linestyle='--', alpha=0.7)
-        
-        #plt.title('Prediksi Harga 5 Hari ke Depan', fontsize=14, fontweight='bold')
-        #plt.xlabel('Tanggal', fontsize=12)
-        #plt.ylabel(f'Harga {symbol.upper()} (Rp)', fontsize=12)
-        #plt.gca().yaxis.set_major_formatter(FuncFormatter(lambda x, p: f'Rp{x:,.0f}'))
-        #plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
-        #plt.xticks(rotation=45, ha='right')
-        #plt.legend()
-        #plt.grid(True, alpha=0.3)
-        
-        # Subplot 2: Prediksi Masa Depan
-    if future_prices:
-        plt.subplot(2, 1, 2)
-        
-        # Gabungkan data historis terbaru dengan prediksi
-        last_prices = df['Close'].tail(10).values
-        last_dates = df.index[-10:]
-        
-        # Fix: Ensure future_dates is properly created as a list
-        future_dates = []
-        for i in range(1, len(future_prices) + 1):
-            future_date = datetime.datetime.now() + datetime.timedelta(days=i)
-            future_dates.append(future_date)
-        
-        # Plot data historis terbaru
-        plt.plot(last_dates, last_prices, label='Historical Price', color='blue', linewidth=2)
-        
-        # Plot prediksi masa depan
-        plt.plot(future_dates, future_prices, label='Future Prediction', color='green', linewidth=2, marker='o')
-        
-        # Hubungkan titik terakhir historis dengan prediksi pertama
-        # Fix: Proper type checking and indexing
-        if len(future_dates) > 0 and len(last_dates) > 0 and len(last_prices) > 0 and len(future_prices) > 0:
-            plt.plot([last_dates.iloc[-1], future_dates[0]], [last_prices[-1], future_prices[0]], 
-                    color='green', linewidth=2, linestyle='--', alpha=0.7)
-        
-        plt.title('Prediksi Harga 5 Hari ke Depan', fontsize=14, fontweight='bold')
-        plt.xlabel('Tanggal', fontsize=12)
-        plt.ylabel(f'Harga {symbol.upper()} (Rp)', fontsize=12)
-        plt.gca().yaxis.set_major_formatter(FuncFormatter(lambda x, p: f'Rp{x:,.0f}'))
-        plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
-        plt.xticks(rotation=45, ha='right')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
+    features = _resolve_features(df, pretrained)
 
-    plt.tight_layout()
+    if len(df) < look_back + days_ahead:
+        raise ValueError(
+            f"Data tidak cukup. Butuh minimal {look_back + days_ahead}, tersedia {len(df)}."
+        )
 
-    # Simpan grafik
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f'{symbol.replace(".", "_")}_prediction_{timestamp}.png'  # Fix: Replace dots
-    plt.savefig(filename, dpi=300, bbox_inches='tight')
-    print(f"💾 Grafik disimpan sebagai {filename}")
+    feature_df = pl.ensure_float2d_clean(df, features)
+    ret_idx = col_idx(features, "Return")
 
-    # Tampilkan beberapa prediksi terbaru dengan tanggal
-    print(f"\n=== PREDIKSI TERBARU (TEST DATA) ===")
-    num_predictions_to_show = min(5, len(predicted_rescaled))
-    for i in range(num_predictions_to_show):
-        date_idx = -(i+1)
-        try:
-            date_obj = pd.to_datetime(df.index[date_idx])
-            date = date_obj.strftime('%Y-%m-%d')
-        except:
-            date = str(df.index[date_idx])[:10]
-        
-        actual_price = actual_rescaled[date_idx]
-        predicted_price = predicted_rescaled[date_idx]
-        difference = predicted_price - actual_price
-        accuracy_single = max(0, (1 - abs(difference)/actual_price) * 100)  # Ensure non-negative
-        print(f"{date}: Actual=Rp{actual_price:.2f}, Predicted=Rp{predicted_price:.2f} (Selisih: Rp{difference:+.2f}, Akurasi: {accuracy_single:.1f}%)")
+    # §2.1 scaler: split -> fit di train -> transform test. Model pretrained
+    # kompatibel (punya Return) memakai scaler tersimpannya sendiri.
+    scaler, fit_scaler = _resolve_scaler(pretrained)
 
-    plt.show()
-    print("\n=== SELESAI ===")
-    print("Grafik ditampilkan dengan:")
-    print("- Panel atas: Perbandingan prediksi vs actual pada data test")
-    print("- Panel bawah: Prediksi 5 hari ke depan")
-    print(f"- File tersimpan: {filename}")
-    print("Tutup jendela grafik untuk melanjutkan.")
+    split_res = _split_scaled_and_dataset(
+        feature_df,
+        scaler,
+        look_back,
+        days_ahead,
+        cfg["train_ratio"],
+        ret_idx,
+        fit_scaler=fit_scaler,
+    )
+    X_train, y_train = split_res["X_train"], split_res["y_train"]
+    X_test, y_test = split_res["X_test"], split_res["y_test"]
+    start_prices = split_res["start_prices"]
+
+    if X_train.size == 0 or X_test.size == 0:
+        raise ValueError("Dataset kosong setelah preprocessing!")
+
+    pretrained_usable = pretrained and pretrained[0] is not None and "Return" in pretrained[2]
+
+    model, epochs_trained = _select_or_train_model(
+        pretrained_usable,
+        retrain_model,
+        pretrained,
+        X_train,
+        y_train,
+        cfg,
+        days_ahead,
+        verbose,
+    )
+    if model is None:
+        return _fallback_result(df, features)
+
+    # Evaluasi pada level harga (2.2): konversi return -> harga per sampel.
+    pred_prices, actual_prices, agg = _evaluate_on_prices(
+        model, scaler, X_test, y_test, start_prices, features, days_ahead
+    )
+
+    # Baseline pembanding (2.3) pada deret Close test penuh
+    baseline = _compute_baselines(split_res["test_close_actual"])
+    metrics = {**agg, "baseline": baseline}
+
+    if save_model:
+        save_model_to_db(
+            symbol_=symbol,
+            model=model,
+            scaler=scaler,
+            metrics={**agg, "accuracy": agg.get("directional_accuracy", 0.0)},
+            epochs_trained=epochs_trained,
+            features=features,
+        )
+
+    future_prices = predict_future_prices(
+        model, scaler, df, features, actual_days=5
+    )
+    future_dates = [datetime.datetime.now() + datetime.timedelta(days=i) for i in range(1, len(future_prices) + 1)]
+
+    used_model = _used_model_name(pretrained_usable, retrain_model)
+
+    return {
+        "symbol": symbol,
+        "data_source": data_source,
+        "look_back": look_back,
+        "days_ahead": days_ahead,
+        "features": features,
+        "df": df,
+        "feature_df": feature_df,
+        "test_index": split_res["test_index"],
+        "actual_prices": actual_prices,
+        "pred_prices": pred_prices,
+        "actual_h1": actual_prices[:, 0],
+        "pred_h1": pred_prices[:, 0],
+        "future_dates": future_dates,
+        "future_prices": future_prices,
+        "metrics": metrics,
+        "fair_values": _fair_value_block(data_source, df),
+        "used_model": used_model,
+    }
+
+
+def col_idx(features: List[str], name: str) -> int:
+    try:
+        return features.index(name)
+    except ValueError:
+        return 0
+
+
+def _compute_baselines(test_close: np.ndarray) -> Dict:
+    """Hitung metrik baseline (naive persistence & SMA) pd deret Close test.
+
+    - Naive: pred[i] = close[i-1], actual[i] = close[i]
+    - SMA(20): pred[i] = mean(close[i-window:i]), actual[i] = close[i]
+    Mengembalikan metrik MAPE & directional accuracy utk perbandingan.
+    """
+    close = np.asarray(test_close, dtype=float)
+    if len(close) < 3:
+        return {}
+
+    actual = close[1:]
+    naive_pred = close[:-1]
+    naive_metrics = pl.compute_metrics(actual, naive_pred)
+
+    window = 20
+    if len(close) > window + 1:
+        sma_actual = close[window:]
+        sma_pred = np.array(
+            [np.mean(close[i - window : i]) for i in range(window, len(close) - 1)]
+        )
+        sma_actual = sma_actual[: len(sma_pred)]
+        sma_metrics = pl.compute_metrics(sma_actual, sma_pred)
+    else:
+        sma_metrics = {}
+
+    return {
+        "naive": naive_metrics,
+        "sma": sma_metrics,
+    }
+
+
+def _fair_value_block(data_source_: str, df: pd.DataFrame) -> Dict[str, float]:
+    if data_source_ != "yfinance":
+        return {}
+    try:
+        extended = get_extended_fundamental_data(symbol if symbol else "BBRI.JK")
+        current_price = float(df["Close"].iloc[-1])
+        eps = None
+        pe = None
+        return calculate_fair_value(symbol, current_price, eps, pe, extended)
+    except Exception as e:
+        print(f"Fair value tidak tersedia: {e}")
+        return {}
+
+
+def get_extended_fundamental_data(symbol_: str) -> Dict:
+    try:
+        ticker = yf.Ticker(symbol_)
+        info = ticker.info
+        return {
+            "bookValue": info.get("bookValue"),
+            "dividendYield": info.get("dividendYield"),
+            "marketCap": info.get("marketCap"),
+        }
+    except Exception:
+        return {}
+
+
+def _fallback_result(df, features) -> Dict:
+    """Fallback saat TensorFlow tidak tersedia: menggunakan naive baseline."""
+    # Gunakan baseline sederhana dr Close sebagai pengganti model LSTM.
+    return {
+        "features": features,
+        "metrics": {},
+        "future_prices": [],
+        "future_dates": [],
+        "used_model": "baseline_no_tensorflow",
+        "df": df,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fase 2 — Walk-Forward Validation & Eksperimen Arsitektur
+# ---------------------------------------------------------------------------
+def _prepare_experiment_data(data_source_: str, symbol_: str) -> pd.DataFrame:
+    """Ambil data, tambah indikator, return feature matrix urutan tetap."""
+    df = load_data(data_source_, symbol_)
+    df = add_indicators(df)
+    features = _build_features(df)
+    if len(df) < 60:
+        raise ValueError("Data terlalu pendek untuk eksperimen (butuh >= 60 baris).")
+    return df, features
+
+
+def _experiment_matrix(df: pd.DataFrame, features: List[str]) -> Tuple[np.ndarray, int]:
+    """Return array fitur (Close, Return, ...) + indeks kolom Return."""
+    fdf = pl.ensure_float2d_clean(df, features)
+    arr = fdf.values.astype(float)
+    ret_idx = features.index("Return")
+    return arr, ret_idx
+
+
+def run_architecture_experiment(
+    data_source_: str,
+    symbol_: str,
+    look_back: int,
+    days_ahead: int,
+    n_folds: int = 5,
+    max_epochs: int = 10,
+    verbose: int = 0,
+) -> Dict:
+    """Bandingkan LSTM vs GRU vs regresi vs ARIMA vs SARIMA (walk-forward).
+
+    Menghasilkan dict per-model: {folds, summary} metrik (level harga).
+    """
+    df, features = _prepare_experiment_data(data_source_, symbol_)
+    arr, ret_idx = _experiment_matrix(df, features)
+    close = df["Close"].astype(float).values
+
+    if not TENSORFLOW_AVAILABLE:
+        raise ImportError("TensorFlow tidak tersedia untuk eksperimen arsitektur.")
+
+    results: Dict[str, Dict] = {}
+
+    # LSTM (walk-forward, expanding)
+    try:
+        results["LSTM"] = val.walk_forward_validate(
+            arr, look_back, days_ahead, ret_idx, n_folds,
+            val.make_lstm_model(units1=32, units2=16, dropout=0.2),
+            max_epochs=max_epochs, verbose=verbose,
+        )
+    except Exception as e:
+        results["LSTM"] = {"folds": [], "summary": {}, "error": str(e)}
+
+    # GRU (alternatif ringan)
+    try:
+        results["GRU"] = val.walk_forward_validate(
+            arr, look_back, days_ahead, ret_idx, n_folds,
+            val.make_gru_model(units1=32, units2=16, dropout=0.2),
+            max_epochs=max_epochs, verbose=verbose,
+        )
+    except Exception as e:
+        results["GRU"] = {"folds": [], "summary": {}, "error": str(e)}
+
+    # Regresi teknikal (cepat, tanpa LSTM)
+    results["Regresi"] = val.regression_api(close, look_back, days_ahead)
+
+    # ARIMA (baseline statistik klasik)
+    results["ARIMA"] = val.arima_api(close, look_back, days_ahead, order=(1, 0, 1))
+
+    # SARIMA (jika musiman)
+    results["SARIMA"] = val.sarima_api(
+        close, look_back, days_ahead, order=(1, 0, 1), seasonal_order=(0, 0, 0, 0)
+    )
+
+    return {
+        "results": results,
+        "features": features,
+        "look_back": look_back,
+        "days_ahead": days_ahead,
+        "n_folds": n_folds,
+    }
+
+
+def run_hyperparameter_tuning(
+    data_source_: str,
+    symbol_: str,
+    look_back: int,
+    days_ahead: int,
+    max_trials: int = 8,
+) -> Dict:
+    """Hyperparameter tuning (KerasTuner) untuk LSTM, dievaluasi walk-forward.
+
+    Menggunakan data train terakhir utk tuning, lalu fold terakhir utk uji.
+    """
+    df, features = _prepare_experiment_data(data_source_, symbol_)
+    arr, ret_idx = _experiment_matrix(df, features)
+
+    if not TENSORFLOW_AVAILABLE:
+        raise ImportError("TensorFlow tidak tersedia untuk tuning.")
+
+    n = len(arr)
+    min_train = max(look_back + 5, int(n * 0.3))
+    folds = pl.expanding_window_splits(n, 3, min_train, look_back, days_ahead)
+    train_start, train_end, _, _ = folds[-1]
+
+    train_rows = arr[train_start:train_end]
+    scaler = MinMaxScaler().fit(train_rows)
+    train_scaled = scaler.transform(train_rows)
+    X_train, y_train = pl.create_multistep_dataset(
+        train_scaled, look_back, days_ahead, target_col=ret_idx
+    )
+
+    tuner = val.build_tuner(
+        X_train, y_train, look_back, days_ahead, arr.shape[1],
+        max_trials=max_trials, seed=42,
+    )
+    hp = val.best_hyperparams(tuner, X_train, y_train, look_back, days_ahead, arr.shape[1])
+
+    # Evaluasi model terbaik pada fold test terakhir via walk-forward
+    best_builder = val.make_lstm_model(units1=hp["units1"], units2=hp["units2"], dropout=hp["dropout"], lr=hp["lr"])
+    wf = val.walk_forward_validate(
+        arr, look_back, days_ahead, ret_idx, n_folds=2,
+        build_model=best_builder, max_epochs=10, verbose=0,
+    )
+
+    return {"best_hyperparams": hp, "walk_forward": wf}
+
+
+def cli_walk_forward(
+    data_source_: Optional[str] = None,
+    symbol_: Optional[str] = None,
+    look_back_: Optional[int] = None,
+    days_ahead_: Optional[int] = None,
+    n_folds: int = 5,
+    max_epochs: int = 10,
+) -> None:
+    """CLI utk menjalankan eksperimen arsitektur & menampilkan perbandingan."""
+    src = data_source_ if data_source_ else data_source
+    sym = symbol_ if symbol_ else symbol
+    lb = look_back_ if look_back_ is not None else look_back
+    da = days_ahead_ if days_ahead_ is not None else days_ahead
+
+    print("=== EKSPERIMEN ARSITEKTUR (FASE 2) - WALK-FORWARD ===")
+    print(f"Symbol: {sym} | look_back={lb} | days_ahead={da} | folds={n_folds}")
+
+    exp = run_architecture_experiment(src, sym, lb, da, n_folds=n_folds, max_epochs=max_epochs)
+
+    print(f"\n{'Model':<10}{'MAPE%':>10}{'DACC%':>10}{'R2':>10}{'MAE':>10}")
+    for model, res in exp["results"].items():
+        s = res.get("summary", {})
+        mape = s.get("mape", {}).get("mean")
+        dacc = s.get("directional_accuracy", {}).get("mean")
+        r2 = s.get("r2", {}).get("mean")
+        mae = s.get("mae", {}).get("mean")
+        fmt = lambda v: f"{'-':>10}" if v is None or not np.isfinite(float(v)) else f"{v:>10.2f}"
+        print(f"{model:<10}{fmt(mape)}{fmt(dacc)}{fmt(r2)}{fmt(mae)}")
+
+
+# ---------------------------------------------------------------------------
+# CLI main
+# ---------------------------------------------------------------------------
+def main(
+    use_existing_model: bool = False,
+    retrain_model: bool = False,
+    save_model: bool = True,
+    data_source_: Optional[str] = None,
+    symbol_: Optional[str] = None,
+    look_back_: Optional[int] = None,
+    days_ahead_: Optional[int] = None,
+    verbose: int = 1,
+) -> None:
+    src = data_source_ if data_source_ else data_source
+    sym = symbol_ if symbol_ else symbol
+    lb = look_back_ if look_back_ is not None else look_back
+    da = days_ahead_ if days_ahead_ is not None else days_ahead
+
+    print("=== SISTEM PREDIKSI HARGA CRYPTO/SAHAM ===")
+    print(f"Sumber data: {src}")
+    print(f"Symbol: {sym}")
+    print(f"Look back: {lb} hari")
+    print(f"Prediksi: {da} hari ke depan")
+    print("-" * 50)
+
+    res = run_pipeline(
+        data_source_=src,
+        symbol_=sym,
+        look_back_=lb,
+        days_ahead_=da,
+        use_best_model=use_existing_model,
+        retrain_model=retrain_model,
+        save_model=save_model,
+        verbose=verbose,
+    )
+
+    if not res.get("metrics"):
+        print("Pipeline tidak menghasilkan metrik (kemungkinan TensorFlow tidak tersedia).")
+        return
+
+    metrics = res["metrics"]
+    print("\n=== HASIL EVALUASI (LEVEL HARGA) ===")
+    print(f"RMSE: {metrics.get('rmse', float('nan')):.2f}")
+    print(f"MAE: {metrics.get('mae', float('nan')):.2f}")
+    print(f"MAPE: {metrics.get('mape', float('nan')):.2f}%")
+    print(f"R2: {metrics.get('r2', float('nan')):.2f}")
+    print(f"Directional Accuracy (rata-rata step): {metrics.get('directional_accuracy', float('nan')):.1f}%")
+
+    if res.get("future_prices"):
+        print("\nPREDIKSI HARGA 5 HARI KE DEPAN:")
+        for i, price in enumerate(res["future_prices"], 1):
+            d = res["future_dates"][i - 1].strftime("%Y-%m-%d")
+            print(f"Hari {i} ({d}): {price:.2f}")
+
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        print(f"\n❌ Error dalam eksekusi program: {e}")
-        print("Program dihentikan.")
+    import sys
+
+    args = sys.argv[1:]
+    if "--experiment" in args:
+        try:
+            cli_walk_forward(n_folds=5, max_epochs=10)
+        except Exception as e:
+            print(f"\nError eksperimen: {e}")
+    elif "--tune" in args:
+        try:
+            print("=== HYPERPARAMETER TUNING (FASE 2) ===")
+            res = run_hyperparameter_tuning(
+                data_source,
+                symbol,
+                look_back,
+                days_ahead,
+                max_trials=8,
+            )
+            print("Best hyperparameters:", res["best_hyperparams"])
+            print("Walk-forward summary:", res["walk_forward"]["summary"])
+        except Exception as e:
+            print(f"\nError tuning: {e}")
+    elif "--sentiment" in args:
+        # Fase 3 (4.5) - batch job analisa sentimen pasar terpisah dari training.
+        try:
+            import sentiment as sent
+            from sentiment import make_provider
+
+            offline = "--offline" in args
+            provider = make_provider(prefer_llm="--no-llm" not in args)
+            res = sent.run_sentiment_pipeline(
+                offline=offline, provider=provider, store=True, lag_days=1
+            )
+            daily = res["daily"]
+            print("=== SENTIMEN PASAR (FASE 3) ===")
+            print(f"Artikel diproses : {res['n_articles']}")
+            print(f"Provider        : {res['provider']}")
+            print(f"Baris harian    : {len(daily)}")
+            print(f"Baris tersimpan : {res['stored']}")
+            if not daily.empty:
+                print("\n=== SENTIMENT HARIAN (sudah di-lag 1 hari utk anti look-ahead) ===")
+                print(daily.round(3).to_string())
+        except Exception as e:
+            print(f"\nError sentiment: {e}")
+    else:
+        try:
+            main()
+        except Exception as e:
+            print(f"\nError dalam eksekusi program: {e}")
