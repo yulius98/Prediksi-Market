@@ -128,6 +128,55 @@ def add_return_column(df: pd.DataFrame, col: str = "Close") -> pd.DataFrame:
     return df
 
 
+def adf_stationarity_test(
+    series: Sequence[float],
+    use_adfuller: bool = True,
+) -> Dict[str, object]:
+    """Uji stasioneritas sederhana utk deret (2.4).
+
+    Menggunakan Augmented Dickey-Fuller (ADF) bila `statsmodels` tersedia
+    (fallback: rasio variabilitas & drift). Berguna utk memverifikasi bahwa
+    target *return* lebih stasioner daripada harga level.
+
+    Return dict: {p_value, is_stationary, source, detail}.
+    """
+    series = np.asarray(series, dtype=float)
+    series = series[np.isfinite(series)]
+    if len(series) < 5:
+        return {"p_value": np.nan, "is_stationary": False,
+                "source": "insufficient", "detail": {}}
+
+    if use_adfuller:
+        try:
+            from statsmodels.tsa.stattools import adfuller  # type: ignore[import-not-found]
+
+            stat, p, *_ = adfuller(series, autolag="AIC")
+            return {
+                "p_value": float(p),
+                "is_stationary": bool(p <= 0.05),
+                "source": "adf",
+                "detail": {"adf_statistic": float(stat)},
+            }
+        except Exception as e:
+            logger = __import__("logging").getLogger(__name__)
+            logger.debug("ADF tidak tersedia (%s); pakai fallback variabilitas.", e)
+
+    # Fallback: stasioner jika variabelitas antar segmen rendah dibandingkan
+    # dengan level (proxy sederhana tanpa dependensi eksternal).
+    n = len(series)
+    half = n // 2
+    std_total = float(np.std(series))
+    std_half = float(np.std(series[:half]) + np.std(series[half:])) / 2
+    drift = float(np.abs(series[-1] - series[0]) / max(np.abs(series).mean(), 1e-9))
+    is_stationary = bool(std_total > 0 and (std_half / max(std_total, 1e-9)) < 2.5 and drift < 1.0)
+    return {
+        "p_value": np.nan,
+        "is_stationary": is_stationary,
+        "source": "variability-fallback",
+        "detail": {"std_total": std_total, "std_half_avg": std_half, "drift": drift},
+    }
+
+
 # ---------------------------------------------------------------------------
 # Baseline pembanding (2.3)
 # ---------------------------------------------------------------------------

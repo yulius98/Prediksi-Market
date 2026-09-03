@@ -9,6 +9,8 @@ tensorflow
 
 # Fase 2 - Walk-forward validation, tuning & eksperimen arsitektur
 keras-tuner
+# KerasTuner RandomSearch memerlukan tensorboard untuk logging trial
+tensorboard
 statsmodels
 
 # Fase 3 - LLM API (OpenAI/Groq); opsional, fallback lexicon tetap jalan tanpa ini

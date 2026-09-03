@@ -411,6 +411,51 @@ def safe_sentiment_lag(df: pd.DataFrame, lag_days: int = 0) -> pd.DataFrame:
     return out
 
 
+def audit_lookahead(
+    sentiment_df: pd.DataFrame,
+    target_index: Optional[pd.DatetimeIndex] = None,
+    lag_days: int = 1,
+) -> Dict[str, object]:
+    """§4.4 - Audit eksplisit potensi look-ahead bias.
+
+    Memverifikasi bahwa kolom sentimen yg dikonsumsi model TIDAK boleh mengandung
+    nilai pada tanggal selain tanggal-tanggal yg tersedia sebelum prediksi.
+    Return status audit + tanggal-tanggal berisiko.
+
+    - `sentiment_df`: deret sentimen (index datetime) yg akan digabung.
+    - `target_index`: indeks tanggal baris target (Close) tempat sentimen dipakai.
+    - `lag_days`: jumlah hari lag yg sudah diterapkan.
+    """
+    if sentiment_df is None or sentiment_df.empty:
+        return {"status": "SKIP", "reason": "tidak ada data sentimen", "risky_dates": []}
+
+    risky: List[str] = []
+    idx = pd.DatetimeIndex(sentiment_df.index)
+    if lag_days < 0:
+        risky = [str(d.date()) for d in idx]
+
+    if target_index is not None:
+        target = pd.DatetimeIndex(target_index)
+        for d in idx:
+            # sentimen tanggal d boleh dipakai utk target PADA ATAU SETELAH d+lag
+            earliest_use = d + pd.Timedelta(days=max(lag_days, 0))
+            if (target < earliest_use).any():
+                risky.append(str(d.date()))
+
+    status = "AMAN" if not risky else "PERLU_MITIGASI"
+    return {
+        "status": status,
+        "lag_days": lag_days,
+        "n_risky_dates": len(risky),
+        "risky_dates": sorted(set(risky))[:50],
+        "reason": (
+            "Semua sentimen hanya dipakai pada/ setelah tanggal (lag diterapkan)."
+            if not risky else
+            "Ada tanggal sentimen yg tersedia lebih awal dr target (berisiko bocor)."
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # 4.5 - Penyimpanan & cache (SQLite). DB terpisah dr training_history.
 # ---------------------------------------------------------------------------
@@ -557,6 +602,86 @@ def summarize_earnings(
     except Exception as e:
         logger.warning("Gagal summarize earnings: %s", e)
         return {"status": "neutral", "score": 0.0, "alasan": str(e)}
+
+
+def fetch_latest_earnings(symbol: str) -> Dict[str, Any]:
+    """§4.1 - Ambil ringkasan laba kuartalan terbaru dr yfinance (beat/miss).
+
+    Memanfaatkan `.get_earnings_dates()` utk tanggal rilis lalu data eps dr
+    `_quarterly_income_stmt`. Tidak butuh text laporan manual; menghasilkan
+    ringkasan terstruktur utk di-feed ke `summarize_earnings`.
+    """
+    try:
+        import yfinance as yf
+
+        ticker = yf.Ticker(symbol)
+        dates = ticker.get_earnings_dates(limit=1)
+        if dates is None or dates.empty:
+            return {"status": "n/a", "score": 0.0, "alasan": "tidak ada jadwal earning"}
+        report_date = str(getattr(dates.index[-1], "date", dates.index[-1]))
+        eps = dates.iloc[-1].get("Reported EPS")
+        est = dates.iloc[-1].get("EPS Estimate")
+        try:
+            eps_f = float(eps) if eps is not None and not pd.isna(eps) else None
+        except (TypeError, ValueError):
+            eps_f = None
+        try:
+            est_f = float(est) if est is not None and not pd.isna(est) else None
+        except (TypeError, ValueError):
+            est_f = None
+        if eps_f is None or est_f is None:
+            return {"status": "neutral", "score": 0.0,
+                    "alasan": f"EPS/estimasi tak tersedia utk {report_date}"}
+        diff = eps_f - est_f
+        denom = max(abs(est_f), 1e-9)
+        score = float(np.clip(diff / denom, -1.0, 1.0))
+        status = "beat" if score > 0.05 else ("miss" if score < -0.05 else "neutral")
+        return {
+            "status": status,
+            "score": score,
+            "alasan": f"EPS {eps_f:.2f} vs estimasi {est_f:.2f} ({report_date})",
+            "report_date": report_date,
+            "eps": eps_f,
+            "estimate": est_f,
+        }
+    except Exception as e:
+        logger.warning("Gagal fetch earnings %s: %s", symbol, e)
+        return {"status": "n/a", "score": 0.0, "alasan": str(e)}
+
+
+def score_articles_inter_rater(
+    articles: List[NewsArticle],
+    providers: List[BaseProvider],
+    max_articles: int = 200,
+) -> List[ScoredArticle]:
+    """§7 - Inter-rater: skor rata-rata dari beberapa provider/prompt utk
+    mengurangi bias satu penilai.
+
+    Bila hanya satu provider, hasilnya sama dgn `score_articles` (av studio).
+    Return list ScoredArticle dengan skor = mean seluruh provider.
+    """
+    if not providers:
+        return []
+    if len(providers) == 1:
+        return score_articles(articles, providers[0], max_articles=max_articles)
+    cache = _load_score_cache()
+    out: List[ScoredArticle] = []
+    for a in articles[:max_articles]:
+        text = a.text()
+        scores = []
+        for p in providers:
+            key = f"{p.name}::{text}"
+            if key in cache:
+                scores.append(cache[key])
+            else:
+                try:
+                    sc = p.score(text)
+                except Exception:  # pragma: no cover - API error
+                    sc = 0.0
+                _save_score_cache(key, sc)
+                scores.append(sc)
+        out.append(ScoredArticle(a, float(np.mean(scores))))
+    return out
 
 
 # ---------------------------------------------------------------------------

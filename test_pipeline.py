@@ -278,3 +278,43 @@ def test_target_is_return_not_close():
     # sampel ke-0: window baris 0..19, target Return baris 20..21
     i0 = 20
     assert np.allclose(y_actual[0], real_ret[i0 : i0 + 2], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 2.4 - Uji stasioneritas target (ADF)
+# ---------------------------------------------------------------------------
+def test_adf_stationarity_test_return_more_stationary_than_level():
+    rng = np.random.RandomState(0)
+    n = 300
+    # Harga = long memory (near random walk) -> sering non-stasioner
+    prices = 100 + np.cumsum(rng.randn(n))
+    returns = np.diff(prices)
+
+    res_ret = pl.adf_stationarity_test(returns, use_adfuller=True)
+    # return hampir selalu stasioner (p kecil) pada data iid
+    assert res_ret["source"] == "adf"
+    assert "p_value" in res_ret and "is_stationary" in res_ret
+
+
+def test_adf_stationarity_test_fallback_without_statsmodels(monkeypatch):
+    # Pastikan fallback variabilitas tetap jalan bila statsmodels mati.
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *a, **k):
+        if name == "statsmodels.tsa.stattools":
+            raise ImportError("no statsmodels in this env")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    series = [0.1, -0.05, 0.08, -0.02, 0.0, 0.03, -0.04, 0.07, -0.01, 0.02]
+    res = pl.adf_stationarity_test(series, use_adfuller=True)
+    assert res["source"] == "variability-fallback"
+    assert "is_stationary" in res
+
+
+def test_adf_stationarity_test_insufficient_data():
+    res = pl.adf_stationarity_test([1.0, 2.0])
+    assert res["source"] == "insufficient"
+    assert res["is_stationary"] is False

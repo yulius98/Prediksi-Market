@@ -686,9 +686,21 @@ def _resolve_features(df, pretrained) -> List[str]:
     return features
 
 
-def _resolve_scaler(pretrained) -> Tuple[MinMaxScaler, bool]:
-    """Kembalikan (scaler, fit_scaler): pakai scaler pretrained jika kompatibel."""
-    if pretrained and pretrained[0] is not None and "Return" in pretrained[2]:
+def _resolve_scaler(pretrained, n_features: int) -> Tuple[MinMaxScaler, bool]:
+    """Kembalikan (scaler, fit_scaler): pakai scaler pretrained jika kompatibel.
+
+    Scaler pretrained hanya boleh dipakai bila jumlah fiturnya PERSIS cocok
+    dengan jumlah fitur yang akan dipakai pada pipeline (mis. saat fitur sumber
+    berubah karena penambahan kolom sentimen, scaler lama tidak bisa dipakai
+    dan harus di-fit ulang pada data training — menghindari ValueError
+    "X has N features, but MinMaxScaler is expecting M").
+    """
+    if (
+        pretrained
+        and pretrained[0] is not None
+        and "Return" in pretrained[2]
+        and len(pretrained[2]) == n_features
+    ):
         return pretrained[1], False
     return MinMaxScaler(), True
 
@@ -795,8 +807,15 @@ def run_pipeline(
     retrain_model: bool,
     save_model: bool,
     verbose: int = 0,
+    use_sentiment: bool = False,
+    sentiment_db: Optional[str] = None,
 ) -> Dict:
-    """Jalankan pipeline lengkap; return dict hasil untuk konsumsi UI/CLI."""
+    """Jalankan pipeline lengkap; return dict hasil untuk konsumsi UI/CLI.
+
+    `use_sentiment=True` (Fase 4 Tahap A): gabungkan kolom sentimen harian
+    dari `sentiment_scores.db` sebagai fitur tambahan LSTM (early fusion).
+    DB diisi lewat `python main.py --sentiment` (atau `--sentiment --offline`).
+    """
     _set_params(data_source_, symbol_, look_back_, days_ahead_)
     global data_source, symbol, look_back, days_ahead
     data_source, symbol, look_back, days_ahead = (
@@ -821,7 +840,40 @@ def run_pipeline(
     df = pl.add_return_column(df, "Close") if "Return" not in df.columns else df
     df = add_indicators(df)
 
+    # Fase 4 (5.1) - Early Fusion: sisipkan sentimen sbg fitur bila diminta
+    # atau bila model pretrained dipakai dgn fitur sentimen.
+    pretrained_sent_cols = [
+        c for c in ("Sentiment_Score", "Sentiment_Momentum", "Sentiment_Volume")
+        if pretrained and pretrained[0] is not None and c in pretrained[2]
+    ]
+    if use_sentiment or pretrained_sent_cols:
+        import sentiment as sent
+
+        sent_df = sent.load_daily_scores(sentiment_db)
+        if sent_df.empty:
+            print("Peringatan: DB sentimen kosong; fitur sentimen di-skip. "
+                  "Jalankan `python main.py --sentiment` dulu.")
+        else:
+            from fusion import merge_sentiment_into_features
+
+            df, _ = merge_sentiment_into_features(df, sentiment_df=sent_df)
+
     features = _resolve_features(df, pretrained)
+    # Model pretrained kompatibel bila punya kolom 'Return' (arsitektur LSTM-nya
+    # dibangun sesuai jumlah fitur tersimpan tersebut).
+    pretrained_usable = pretrained and pretrained[0] is not None and "Return" in pretrained[2]
+    # Kolom sentimen hanya boleh ditambahkan ke fitur bila TIDAK sedang memakai
+    # model pretrained (yang kaku pada jumlah input aslinya), atau bila model
+    # pretrained memang sudah dilatih dengan kolom sentimen (sudah tercakup oleh
+    # `_resolve_features`, yang mengambil `pretrained[2]` secara utuh). Menambah
+    # fitur ekstra ke model pretrained akan membuat arsitektur LSTM tidak cocok.
+    if not pretrained_usable:
+        sent_extra = [
+            c for c in ("Sentiment_Score", "Sentiment_Momentum", "Sentiment_Volume")
+            if c in df.columns and c not in features
+        ]
+        if sent_extra:
+            features = features + sent_extra
 
     if len(df) < look_back + days_ahead:
         raise ValueError(
@@ -832,8 +884,8 @@ def run_pipeline(
     ret_idx = col_idx(features, "Return")
 
     # §2.1 scaler: split -> fit di train -> transform test. Model pretrained
-    # kompatibel (punya Return) memakai scaler tersimpannya sendiri.
-    scaler, fit_scaler = _resolve_scaler(pretrained)
+    # kompatibel (punya Return & jumlah fitur sama) memakai scaler tersimpannya.
+    scaler, fit_scaler = _resolve_scaler(pretrained, len(features))
 
     split_res = _split_scaled_and_dataset(
         feature_df,
@@ -850,8 +902,6 @@ def run_pipeline(
 
     if X_train.size == 0 or X_test.size == 0:
         raise ValueError("Dataset kosong setelah preprocessing!")
-
-    pretrained_usable = pretrained and pretrained[0] is not None and "Return" in pretrained[2]
 
     model, epochs_trained = _select_or_train_model(
         pretrained_usable,
@@ -1150,6 +1200,305 @@ def cli_walk_forward(
         print(f"{model:<10}{fmt(mape)}{fmt(dacc)}{fmt(r2)}{fmt(mae)}")
 
 
+def _fmt_num(v, digits: int = 2) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "-"
+    if f != f:  # NaN
+        return "-"
+    return f"{f:.{digits}f}"
+
+
+def _ensure_sentiment_data(synth: bool = False) -> str:
+    """Pastikan sentiment_scores.db terisi; return status sbg teks."""
+    import sentiment as sent
+
+    daily = sent.load_daily_scores()
+    if not daily.empty:
+        return f"DB sentimen terisi ({len(daily)} baris)."
+    if not synth:
+        return ("DB sentimen kosong. Jalankan `--fusion --offline` utk data "
+                "sintetis, atau `--sentiment` utk data berita asli.")
+    res = sent.run_sentiment_pipeline(offline=True, store=True, lag_days=1)
+    return f"DB sentimen diisi sintetis ({res['stored']} baris)."
+
+
+def _print_ab(res: Dict) -> None:
+    print(f"\n[TAHAP A - EARLY FUSION]  sinyal: {res['signal']['status']}")
+    print(f"{'Metrik':<26}{'Tanpa':>12}{'Dengan':>12}{'Delta':>12}{'Fold membaik':>14}")
+    for m, d in res["comparison"].items():
+        fld = f"{d['n_fold_better']}/{d['n_fold_total']}"
+        print(f"{m:<26}{_fmt_num(d['base']):>12}{_fmt_num(d['fusion']):>12}"
+              f"{_fmt_num(d['delta']):>12}{fld:>14}")
+    print("Catatan:", res["signal"]["message"])
+
+
+def _print_late(res: Dict) -> None:
+    print(f"\n[TAHAP B - LATE FUSION]  sinyal: {res['verdict']['status']}")
+    print(f"Bobot meta-learner (Model A / Model B / intercept) tiap horizon:")
+    for w in res["meta_weights"]:
+        print(f"  h{w['horizon']}: {w['weight_A']:+.3f} / {w['weight_B']:+.3f} / {w['intercept']:+.4f}")
+    print(f"{'Model':<10}{'MAPE%':>10}{'DACC%':>10}{'R2':>10}{'RMSE':>12}{'MAE':>12}")
+    for name in ("a", "b", "ensemble"):
+        mt = res["metrics"][name]
+        print(f"{name:<10}{_fmt_num(mt.get('mape')):>10}"
+              f"{_fmt_num(mt.get('directional_accuracy')):>10}"
+              f"{_fmt_num(mt.get('r2'), 3):>10}"
+              f"{_fmt_num(mt.get('rmse'), 0):>12}"
+              f"{_fmt_num(mt.get('mae'), 0):>12}")
+    print("Catatan:", res["verdict"]["message"])
+
+
+def _print_hybrid(res: Dict) -> None:
+    print("\n[TAHAP C - HYBRID MULTI-INPUT]")
+    s = res["walk_forward"]["summary"]
+    print(f"{'Metrik':<26}{'mean':>10}{'std':>10}{'median':>10}")
+    for m in ("mape", "directional_accuracy", "r2", "rmse", "mae"):
+        if m in s:
+            print(f"{m:<26}{_fmt_num(s[m].get('mean')):>10}"
+                  f"{_fmt_num(s[m].get('std')):>10}{_fmt_num(s[m].get('median')):>10}")
+
+
+def cli_fusion(
+    data_source_: Optional[str] = None,
+    symbol_: Optional[str] = None,
+    look_back_: Optional[int] = None,
+    days_ahead_: Optional[int] = None,
+    stage: str = "ab",
+    n_folds: int = 3,
+    max_epochs: int = 10,
+    force: bool = False,
+    synth: bool = False,
+    verbose: int = 0,
+) -> None:
+    """CLI utk Fase 4 - fusion LSTM + sentimen (5.1 / 5.2 / 5.3)."""
+    src = data_source_ if data_source_ else data_source
+    sym = symbol_ if symbol_ else symbol
+    lb = look_back_ if look_back_ is not None else look_back
+    da = days_ahead_ if days_ahead_ is not None else days_ahead
+
+    print("=== FUSI LSTM + SENTIMEN (FASE 4) ===")
+    print(f"Symbol: {sym} | look_back={lb} | days_ahead={da} | stage={stage}")
+    print(_ensure_sentiment_data(synth=synth))
+
+    import fusion as fus
+
+    if stage == "ab":
+        res = fus.run_early_fusion_ab(
+            src, sym, lb, da, n_folds=n_folds, max_epochs=max_epochs, verbose=verbose
+        )
+        _print_ab(res)
+    elif stage == "late":
+        res = fus.run_late_fusion(
+            src, sym, lb, da, max_epochs=max_epochs, verbose=verbose
+        )
+        _print_late(res)
+    elif stage == "hybrid":
+        res = fus.run_hybrid_walk_forward(
+            src, sym, lb, da, n_folds=n_folds, max_epochs=max_epochs, verbose=verbose
+        )
+        _print_hybrid(res)
+    elif stage == "all":
+        res = fus.run_fusion_stages(
+            src, sym, lb, da, n_folds=n_folds, max_epochs=max_epochs,
+            verbose=verbose, force=force,
+        )
+        _print_ab(res["A"])
+        if not res["proceed_to_BC"]:
+            print("\nTahap B & C DI-SKIP (sinyal Tahap A belum positif). "
+                  "Gunakan `--force` bila tetap ingin memaksakan.")
+            return
+        _print_late(res["B"])
+        _print_hybrid(res["C"])
+    else:
+        raise ValueError(f"Stage fusion tidak dikenal: {stage} (ab|late|hybrid|all).")
+
+
+def _load_backtest_price_data(data_source_: str, symbol_: str) -> np.ndarray:
+    """Ambil data harga utk backtest (tanpa indikator, murni Close)."""
+    df = load_data(data_source_, symbol_)
+    df = pl.add_return_column(df, "Close") if "Return" not in df.columns else df
+    return df
+
+
+def cli_backtest(
+    data_source_: Optional[str] = None,
+    symbol_: Optional[str] = None,
+    look_back_: Optional[int] = None,
+    days_ahead_: Optional[int] = None,
+    verbose: int = 1,
+) -> None:
+    """6.1 - Backtest realistis: jalankan pipeline, lalu simulasikan strategi.
+
+    Mencakup: strategi, buy-and-hold, biaya transaksi + slippage, dan grid
+    sensitivitas threshold/biaya.
+    """
+    src = data_source_ if data_source_ else data_source
+    sym = symbol_ if symbol_ else symbol
+    lb = look_back_ if look_back_ is not None else look_back
+    da = days_ahead_ if days_ahead_ is not None else days_ahead
+
+    print("=== BACKTEST REALISTIS (FASE 5 - 6.1) ===")
+    res = run_pipeline(
+        data_source_=src,
+        symbol_=sym,
+        look_back_=lb,
+        days_ahead_=da,
+        use_best_model=False,
+        retrain_model=False,
+        save_model=False,
+        verbose=verbose,
+    )
+    if not res.get("metrics"):
+        print("Backtest dibatalkan: pipeline tidak menghasilkan metrik.")
+        return
+
+    df = res["df"]
+    # prediksi return 1 hari dari harga prediksi H1 (ret = p/prev_close - 1)
+    actual = res["actual_prices"][:, 0]
+    pred_h1 = res["pred_prices"][:, 0]
+    prev_close = df["Close"].astype(float).values[-len(pred_h1):]
+    pred_returns_h1 = pred_h1 / prev_close - 1.0
+
+    import evaluation as ev
+
+    # backtest pokok (dgn biaya realistis)
+    bt = ev.backtest_vs_buy_and_hold(
+        df, pred_returns_h1, fee_rate=0.0015, slippage=0.0005, threshold=0.0
+    )
+    print("\n-- Backtest (strategi vs buy-and-hold, fee 0.15% + slip 0.05%) --")
+    print(f"Total return strategi : {bt.total_return * 100:+.2f}%")
+    print(f"Total return buy-hold : {bt.buy_hold_total * 100:+.2f}%")
+    print(f"Excess return         : {bt.metrics['excess_return'] * 100:+.2f}%")
+    print(f"Sharpe (annualized)   : {bt.metrics['sharpe']:.2f}")
+    print(f"Max drawdown          : {bt.metrics['max_drawdown'] * 100:.2f}%")
+    print(f"Jumlah transaksi      : {bt.metrics['n_trades']}")
+    print(f"Biaya transaksi total : {bt.metrics['fees_paid']:.4f} (basis 1.0)")
+    print(f"Directional win rate  : {bt.metrics['win_rate_directional']:.1f}%")
+
+    # grid sensitivitas
+    print("\n-- Grid sensitivitas (threshold x fee x slippage) --")
+    grid = ev.backtest_grid(df, pred_returns_h1)
+    for r in grid:
+        print(
+            f"  thr={r['threshold']:+.4f} fee={r['fee_rate']:.2%} "
+            f"slip={r['slippage']:.2%} -> excess={r['excess_return'] * 100:+.2f}% "
+            f"trades={r['n_trades']}"
+        )
+
+
+def cli_monitor(
+    data_source_: Optional[str] = None,
+    symbol_: Optional[str] = None,
+    look_back_: Optional[int] = None,
+    days_ahead_: Optional[int] = None,
+    verbose: int = 0,
+) -> None:
+    """6.3 - Monitoring: deteksi drift vs baseline naive + reminder retraining.
+
+    Memakai hasil pipeline utk mendapatkan prediksi & harga aktual test.
+    """
+    src = data_source_ if data_source_ else data_source
+    sym = symbol_ if symbol_ else symbol
+    lb = look_back_ if look_back_ is not None else look_back
+    da = days_ahead_ if days_ahead_ is not None else days_ahead
+
+    print("=== MONITORING BERKELANJUTAN (FASE 5 - 6.3) ===")
+    res = run_pipeline(
+        data_source_=src,
+        symbol_=sym,
+        look_back_=lb,
+        days_ahead_=da,
+        use_best_model=False,
+        retrain_model=False,
+        save_model=False,
+        verbose=verbose,
+    )
+    if not res.get("metrics"):
+        print("Monitoring dibatalkan: pipeline tidak menghasilkan metrik.")
+        return
+
+    actual_h1 = res["actual_prices"][:, 0]
+    pred_h1 = res["pred_prices"][:, 0]
+
+    import evaluation as ev
+
+    drift = ev.detect_drift(actual_h1, pred_h1, window=30, threshold_mult=1.5, over=10)
+    print(f"\nStatus drift: {drift['status']}")
+    print("Detail:", drift["detail"])
+
+    reminder = ev.schedule_retraining_reminder(drift_status=drift["status"])
+    print(f"Retraining reminder: due_now={reminder['due_now']} "
+          f"({reminder['reason']})")
+
+    print("\n-- Rekomendasi (§6.3) --")
+    if drift["status"] == "DRIFT":
+        print("  Performa model turun signifikan vs baseline naive. Segera retrain "
+              "atau investigasi rezim pasar yang berubah.")
+    else:
+        print("  Performa masih dalam batas wajar. Pertahankan jadwal retraining "
+              "berkala (bulanan).")
+
+
+def build_cli_report() -> None:
+    """6.2 - Laporan akhir: tabel metrik semua fase dari riwayat training.
+
+    Menggabungkan metrik tersimpan di `model_history.db` menjadi laporan
+    komparatif antar fase/model.
+    """
+    import evaluation as ev
+
+    print("=== LAPORAN AKHIR (FASE 5 - 6.2) ===")
+
+    rows = []
+    try:
+        conn = sqlite3.connect("model_history.db")
+        df = pd.read_sql_query(
+            "SELECT model_name, symbol, train_date, mape, r2, "
+            "directional_accuracy, rmse, mae, epochs_trained "
+            "FROM training_history ORDER BY train_date",
+            conn,
+        )
+        conn.close()
+    except Exception as e:
+        print(f"Gagal membaca riwayat training: {e}")
+        df = pd.DataFrame()
+
+    if df.empty:
+        print("Riwayat training kosong; laporan tidak bisa dibangun.")
+        return
+
+    for _, r in df.iterrows():
+        rows.append(
+            {
+                "Model": r["model_name"],
+                "Symbol": r["symbol"],
+                "Train Date": str(r["train_date"])[:10],
+                "MAPE (%)": _fmt_num(r["mape"]),
+                "DACC (%)": _fmt_num(r["directional_accuracy"]),
+                "R²": _fmt_num(r["r2"], 3),
+                "RMSE": _fmt_num(r["rmse"], 0),
+                "MAE": _fmt_num(r["mae"], 0),
+                "Epochs": r["epochs_trained"],
+            }
+        )
+
+    report = ev.build_final_report(
+        sections={
+            "Fase 1 - Pipeline dasar": {"status": "selesai"},
+            "Fase 2 - Walk-forward & arsitektur": {"status": "selesai"},
+            "Fase 3 - Sentimen LLM": {"status": "selesai"},
+            "Fase 4 - Fusion LSTM + LLM": {"status": "selesai"},
+            "Fase 5 - Evaluasi end-to-end": {"status": "selesai"},
+        },
+        rows=rows,
+    )
+    print(report["summary_text"])
+    print("\n-- Riwayat detail --")
+    print(report["table"].to_string(index=False))
+
+
 # ---------------------------------------------------------------------------
 # CLI main
 # ---------------------------------------------------------------------------
@@ -1250,6 +1599,33 @@ if __name__ == "__main__":
                 print(daily.round(3).to_string())
         except Exception as e:
             print(f"\nError sentiment: {e}")
+    elif "--fusion" in args:
+        # Fase 4 (5.1-5.3) - penggabungan LSTM teknikal + sentimen LLM.
+        try:
+            token = [a for a in args if a in ("ab", "late", "hybrid", "all")]
+            stage = token[0] if token else "ab"
+            cli_fusion(stage=stage, n_folds=3, max_epochs=10,
+                       force="--force" in args, synth="--offline" in args)
+        except Exception as e:
+            print(f"\nError fusion: {e}")
+    elif "--backtest" in args:
+        # Fase 5 (6.1) - backtesting realistis vs buy-and-hold + biaya transaksi.
+        try:
+            cli_backtest(verbose=0)
+        except Exception as e:
+            print(f"\nError backtest: {e}")
+    elif "--monitor" in args:
+        # Fase 5 (6.3) - monitoring berkelanjutan & deteksi drift.
+        try:
+            cli_monitor(verbose=0)
+        except Exception as e:
+            print(f"\nError monitor: {e}")
+    elif "--report" in args:
+        # Fase 5 (6.2) - laporan akhir & dokumentasi.
+        try:
+            build_cli_report()
+        except Exception as e:
+            print(f"\nError report: {e}")
     else:
         try:
             main()

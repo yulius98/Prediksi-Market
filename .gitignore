@@ -36,6 +36,9 @@ models/
 sentiment_scores.db
 .score_cache.json
 
+# Artifak KerasTuner (dibuat oleh `python main.py --tune`)
+kt_tuning/
+
 # Environment / secrets - JANGAN di-push ke GitHub. Gunakan .env.example sbg template.
 .env
 .env.*
